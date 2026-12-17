@@ -52,6 +52,12 @@ NETWORKS_TEST = range(299_501, 299_549)
 HIGH_VF_FIRST = 500_001  # highvf_<index> (high_vf_settings): 30-55% VF compacted composites & hard webs/crossings
 HIGH_VF_VAL = range(499_001, 499_033)
 HIGH_VF_TEST = range(499_501, 499_549)
+LOW_VF_FIRST = 600_001  # lowvf_<index> (low_vf_settings): ultra-low VF (0.05-1.0%), isolated fibers & percentile stretch
+LOW_VF_VAL = range(599_001, 599_033)
+LOW_VF_TEST = range(599_501, 599_549)
+MIXED_VF_FIRST = 700_001  # mixedvf_<index> (mixed_vf_settings): spatially split high-VF + ultra-low/empty in one scan
+MIXED_VF_VAL = range(699_001, 699_033)
+MIXED_VF_TEST = range(699_501, 699_549)
 SEAMS_FIRST = 129_001  # mixed scans from here up may also have binder seams (val 129001-129032, test 129501-129548,
 # training from 130001); the scans below keep exactly what they were made with
 SEED = 1_000_000  # each scan's random stream is default_rng(SEED + index): no other family's seeds are met
@@ -308,6 +314,51 @@ def high_vf_settings(index: int) -> dict:
         }
     return {**s, "fill": "high_vf", "total": round(total, 4), "orientation": orientation,
             "types": types, "binder": binder, "pockets": [], "family": "highvf"}
+
+
+def low_vf_settings(index: int) -> dict:
+    """``lowvf_<index>``: ultra-low volume fraction (0.05-1.0% VF) — just 1 to ~12 isolated fibers in the
+    volume, testing both sparse geometry and the auto-percentile stretch regime below 0.5% VF."""
+    s = mixed_settings(index)
+    rng = np.random.default_rng([SEED + index, 29])
+    total = float(np.exp(rng.uniform(np.log(0.0005), np.log(0.010))))
+    k = int(rng.choice([1, 2], p=[0.65, 0.35]))
+    types = [dict(t) for t in s["types"][:k]]
+    share = rng.dirichlet(np.ones(k))
+    for t, sh in zip(types, share):
+        t["share"] = round(float(sh), 4)
+        t["packing"] = "single"
+        if rng.random() < 0.7:
+            t["broken"] = 0.0
+    binder = s["binder"] if rng.random() < 0.2 else None
+    return {**s, "fill": "low_vf", "total": round(total, 5), "types": types, "binder": binder,
+            "pockets": [], "family": "lowvf"}
+
+
+def mixed_vf_settings(index: int) -> dict:
+    """``mixedvf_<index>``: spatially heterogeneous volume fraction in a single scan — one region is a dense
+    compacted mat (28-48% local VF) next to an ultra-low-VF (0.1-1.2%) or completely empty region."""
+    s = high_vf_settings(index)
+    rng = np.random.default_rng([SEED + index, 31])
+    axis = int(rng.integers(0, 3))
+    split = round(float(rng.uniform(0.35, 0.65) * SIDE), 1)
+    dense_high = bool(rng.random() < 0.5)
+    zone_share = (SIDE - split) / SIDE if dense_high else split / SIDE
+    dense_vf = float(rng.uniform(0.28, 0.48))
+    sparse_vf = 0.0 if rng.random() < 0.4 else float(np.exp(rng.uniform(np.log(0.001), np.log(0.012))))
+    return {
+        **s,
+        "fill": "mixed_vf",
+        "total": round(dense_vf * zone_share, 4),
+        "dense_zone": {
+            "axis": axis,
+            "split": split,
+            "dense_high": dense_high,
+            "dense_vf": round(dense_vf, 4),
+            "sparse_vf": round(sparse_vf, 5),
+        },
+        "family": "mixedvf",
+    }
 
 
 def _type_settings(rng, d: float, share: float, brightness: float) -> dict:
@@ -710,6 +761,7 @@ def build_fibers(s: dict, crowd: float = 1.0, placement: int = 0) -> list[Fiber]
     rng = np.random.default_rng([s["seed"], 7, placement])
     side = float(SIDE)
     fibers: list[Fiber] = []
+    zone = s.get("dense_zone")
     target_total = s["total"] * crowd * side**3
     for ti, t in enumerate(s["types"]):
         d0 = t["diameter"]
@@ -741,15 +793,44 @@ def build_fibers(s: dict, crowd: float = 1.0, placement: int = 0) -> list[Fiber]
             placed = [m @ rot.T for m in group]
             low, high = np.min([p.min(0) for p in placed], axis=0), np.max([p.max(0) for p in placed], axis=0)
             margin = 0.5 * d_mean + 0.6
+            lo_box = np.full(3, margin)
+            hi_box = np.full(3, side - margin)
+            if zone is not None:
+                ax, sp = zone["axis"], float(zone["split"])
+                if zone["dense_high"]:
+                    lo_box[ax] = max(margin, sp + margin)
+                else:
+                    hi_box[ax] = min(side - margin, sp - margin)
+            if np.any(hi_box <= lo_box + 1.0):
+                break
             for _ in range(20):
-                center = rng.uniform(margin, side - margin, 3) - 0.5 * (low + high)
+                center = rng.uniform(lo_box, hi_box) - 0.5 * (low + high)
                 if domain is not None and _domain(so, center + 0.5 * (low + high)) != domain:
                     continue
-                if layers:
+                if layers and (zone is None or zone["axis"] != 2):
                     center[2] = (layer + 0.5) * side / layers + rng.normal(0.0, 0.1 * side / layers) - 0.5 * (low[2] + high[2])
                 members = []
                 for p in placed:
-                    run = _inside_runs(p + center, margin, side - margin, 4)
+                    pts = p + center
+                    if zone is not None:
+                        run = _inside_runs(pts, margin, side - margin, 4)
+                        if run is not None:
+                            ax = zone["axis"]
+                            in_z = (run[:, ax] >= lo_box[ax]) & (run[:, ax] <= hi_box[ax])
+                            if in_z.all():
+                                pass
+                            else:
+                                # keep the longest contiguous run inside the dense zone
+                                idx = np.flatnonzero(in_z)
+                                if len(idx) >= 4:
+                                    splits = np.where(np.diff(idx) > 1)[0] + 1
+                                    chunks = np.split(idx, splits)
+                                    best = max(chunks, key=len)
+                                    run = run[best] if len(best) >= 4 else None
+                                else:
+                                    run = None
+                    else:
+                        run = _inside_runs(pts, margin, side - margin, 4)
                     if run is not None and _length(run) >= 2.0 * d_mean:
                         members.append(run)
                 if not members or (s["pockets"] and any(_in_pockets(m, s["pockets"], margin) for m in members)):
@@ -763,6 +844,43 @@ def build_fibers(s: dict, crowd: float = 1.0, placement: int = 0) -> list[Fiber]
                         fibers[-1].phase = float(rng.uniform(0, 2 * np.pi))
                     volume += np.pi * (0.5 * d_mean) ** 2 * t["ratio"] * _length(m)
                 break
+        if zone is not None and zone["sparse_vf"] > 0 and len(fibers) < MAX_FIBERS:
+            ax, sp = zone["axis"], float(zone["split"])
+            sparse_share = (sp / side) if zone["dense_high"] else ((side - sp) / side)
+            sparse_target = t["share"] * zone["sparse_vf"] * sparse_share * crowd * side**3
+            sparse_vol = 0.0
+            s_lo = np.full(3, 0.5 * d0 + 0.6)
+            s_hi = np.full(3, side - (0.5 * d0 + 0.6))
+            if zone["dense_high"]:
+                s_hi[ax] = min(s_hi[ax], sp - (0.5 * d0 + 0.6))
+            else:
+                s_lo[ax] = max(s_lo[ax], sp + (0.5 * d0 + 0.6))
+            if np.all(s_hi > s_lo + 2.0 * d0):
+                for _ in range(200):
+                    if sparse_vol >= sparse_target or len(fibers) >= MAX_FIBERS:
+                        break
+                    d_mean = float(np.clip(d0 * (np.exp(rng.normal(0.0, t["spread"])) if t["spread"] else 1.0),
+                                           0.75 * d0, 1.35 * d0))
+                    length = max(side * float(rng.uniform(*t["length"])), 3.0 * d_mean)
+                    axis_pts, bend = _axis(rng, t, length, d_mean, False, _reach(t, d_mean))
+                    rot = _rotation(rng, _direction(rng, so, None))
+                    p = axis_pts @ rot.T
+                    margin = 0.5 * d_mean + 0.6
+                    center = rng.uniform(s_lo, s_hi) - 0.5 * (p.min(0) + p.max(0))
+                    run = _inside_runs(p + center, margin, side - margin, 4)
+                    if run is not None:
+                        in_s = (run[:, ax] >= s_lo[ax]) & (run[:, ax] <= s_hi[ax])
+                        idx = np.flatnonzero(in_s)
+                        if len(idx) >= 4:
+                            splits = np.where(np.diff(idx) > 1)[0] + 1
+                            best = max(np.split(idx, splits), key=len)
+                            run = run[best] if len(best) >= 4 else None
+                        else:
+                            run = None
+                    if run is not None and _length(run) >= 2.0 * d_mean:
+                        fibers.append(Fiber(run, d_mean, t["ratio"], bend, ti, "fiber", t["taper"],
+                                            bool(rng.random() < 0.5)))
+                        sparse_vol += np.pi * (0.5 * d_mean) ** 2 * t["ratio"] * _length(run)
         if t["broken"] > 0:  # short broken pieces of this type, lying among the rest
             count = int(t["broken"] * sum(1 for f in fibers if f.type == ti)) + 2
             for _ in range(count):
@@ -781,9 +899,22 @@ def build_fibers(s: dict, crowd: float = 1.0, placement: int = 0) -> list[Fiber]
                 piece = piece @ _rotation(rng, direction).T
                 margin = 0.5 * d_mean + 0.6
                 for _ in range(20):
-                    p = piece + rng.uniform(margin, side - margin, 3) - piece.mean(0)
-                    if np.all((p >= margin) & (p <= side - margin)) and not (
-                            s["pockets"] and _in_pockets(p, s["pockets"], margin)):
+                    if zone is not None:
+                        b_lo = np.full(3, margin)
+                        b_hi = np.full(3, side - margin)
+                        ax, sp = zone["axis"], float(zone["split"])
+                        if zone["dense_high"]:
+                            b_lo[ax] = max(margin, sp + margin)
+                        else:
+                            b_hi[ax] = min(side - margin, sp - margin)
+                        if np.any(b_hi <= b_lo + 1.0):
+                            break
+                        p = piece + rng.uniform(b_lo, b_hi) - piece.mean(0)
+                        in_bounds = np.all((p >= b_lo) & (p <= b_hi))
+                    else:
+                        p = piece + rng.uniform(margin, side - margin, 3) - piece.mean(0)
+                        in_bounds = np.all((p >= margin) & (p <= side - margin))
+                    if in_bounds and not (s["pockets"] and _in_pockets(p, s["pockets"], margin)):
                         bend = min(40.0 * d_mean, 0.9 / max(max_curvature(p), 1e-9))  # stiff, as bent as it is
                         fibers.append(Fiber(p, d_mean, t["ratio"], bend, ti, "broken"))
                         break

@@ -498,6 +498,12 @@ def main() -> None:
     parser.add_argument("--high-vf", action="store_true",
                         help="high-volume-fraction (30-55%%) compacted composites, tight crossings, and bright webs "
                              "(highvf_<index>; see mixed.high_vf_settings)")
+    parser.add_argument("--low-vf", action="store_true",
+                        help="ultra-low volume fraction (0.05-1.0%%) isolated fibers & percentile-stretch regime "
+                             "(lowvf_<index>; see mixed.low_vf_settings)")
+    parser.add_argument("--mixed-vf", action="store_true",
+                        help="spatially split volume: high-VF mat next to ultra-low-VF or empty region in one scan "
+                             "(mixedvf_<index>; see mixed.mixed_vf_settings)")
     parser.add_argument("--empty", action="store_true",
                         help="fiber-free scans: heavy noise, and pure black regions (empty_<index>; see empty.py)")
     parser.add_argument("--edges", action="store_true",
@@ -517,7 +523,8 @@ def main() -> None:
         # Which settings family is a fixed function of the index, so reruns agree.
         family = ("varied" if args.varied else "pairs" if args.pairs else "hardpairs" if args.hard_pairs
                   else "mixed" if args.mixed else "bends" if args.bends else "networks" if args.networks
-                  else "highvf" if args.high_vf else "empty" if args.empty else "edges" if args.edges
+                  else "highvf" if args.high_vf else "lowvf" if args.low_vf else "mixedvf" if args.mixed_vf
+                  else "empty" if args.empty else "edges" if args.edges
                   else "scanned" if np.random.default_rng(index).random() < args.scanned_share else "dense_hard")
         name = f"{family}_{index}"
         target = args.out / f"{name}.npz"
@@ -535,13 +542,15 @@ def main() -> None:
                 scan, varied = edges.edges_scan(index, cache, check_overlaps=not args.no_overlap_check)
             elif family == "varied":
                 scan, varied = varied_scan(index, cache, check=not args.no_overlap_check)
-            elif family in ("mixed", "bends", "networks", "highvf"):
+            elif family in ("mixed", "bends", "networks", "highvf", "lowvf", "mixedvf"):
                 import mixed
 
                 scan, varied = mixed.mixed_scan(index, cache, check_overlaps=not args.no_overlap_check,
                                                 settings={"bends": mixed.bends_settings,
                                                           "networks": mixed.networks_settings,
-                                                          "highvf": mixed.high_vf_settings}.get(
+                                                          "highvf": mixed.high_vf_settings,
+                                                          "lowvf": mixed.low_vf_settings,
+                                                          "mixedvf": mixed.mixed_vf_settings}.get(
                                                     family, mixed.mixed_settings))
             else:
                 settings = {"dense_hard": ex.dense_hard_settings, "pairs": pairs_settings,
