@@ -85,6 +85,13 @@ class Scanner:
     motion_steps: int = 8
     beam_hardening: float = 0.0  # per unit of path attenuation (see the module notes)
     slice_drift: float = 0.0  # RMS of the slice-to-slice gain and offset (offset in fiber attenuations)
+    # Reconstruction filter kernel for FBP: "shepp-logan" (default), "ram-lak", "cosine", "hamming", or "hann".
+    filter: str = "shepp-logan"
+    # Paganin / TIE phase-retrieval parameter (pixels^2; 0 = off). Applies 1 / (1 + 4*pi^2*alpha*(fz^2 + fu^2))
+    # to the normalized projection intensity before -log and FBP, matching synchrotron phase-retrieved CT.
+    paganin_alpha: float = 0.0
+    # Edge-preserving TV-like denoising strength (0 = off; mimics iterative / SIRT / TV-regularized reconstructions).
+    tv_weight: float = 0.0
 
 
 def acquire(
@@ -145,11 +152,16 @@ def acquire(
     if scanner.noise_blur > 0:
         counts = gaussian_filter(counts, (0, scanner.noise_blur, scanner.noise_blur))
     # Flat-field correction with an ideal flat; the gain error stays as rings.
-    measured = -np.log(np.maximum(counts, 0.5) / scanner.photons)
+    norm_intensity = np.maximum(counts, 0.5) / scanner.photons
+    if scanner.paganin_alpha > 0:
+        norm_intensity = np.maximum(_paganin(norm_intensity, scanner.paganin_alpha), 0.5 / scanner.photons)
+    measured = -np.log(norm_intensity)
 
     # Filtered back-projection, the inverse of the projector above.
-    volume = _native.back_project(_filter(measured), angles, attenuation.shape)
+    volume = _native.back_project(_filter(measured, scanner.filter), angles, attenuation.shape)
     volume *= np.pi / count
+    if scanner.tv_weight > 0:
+        volume = _tv_denoise_3d(volume, scanner.tv_weight)
     if scanner.slice_drift > 0:
         # A smooth random walk along z for the gain and the offset, and half the time one step (a stitch).
         walk = np.cumsum(rng.standard_normal((2, nz)), axis=1)
@@ -184,14 +196,82 @@ def _propagate(line: np.ndarray, phase_line: np.ndarray, distance: float) -> np.
     return out
 
 
-def _filter(sinogram: np.ndarray) -> np.ndarray:
-    """Shepp-Logan ramp filter along the detector rows."""
+def _paganin(intensity: np.ndarray, alpha: float) -> np.ndarray:
+    """Single-material Paganin / TIE phase-retrieval filter on ``(count, nz, width)`` normalized projections."""
+    count, nz, width = intensity.shape
+    pz, pu = min(nz // 2 + 8, 64), min(width // 2 + 8, 64)
+    padded = np.pad(intensity, ((0, 0), (pz, pz), (pu, pu)), mode="edge")
+    fz = np.fft.fftfreq(padded.shape[1])[:, None]
+    fu = np.fft.fftfreq(padded.shape[2])[None, :]
+    kernel = (1.0 / (1.0 + 4.0 * (np.pi**2) * float(alpha) * (fz**2 + fu**2))).astype(np.float32)
+    out = np.empty_like(intensity)
+    for k in range(count):
+        out[k] = np.fft.ifft2(np.fft.fft2(padded[k]) * kernel).real[pz : pz + nz, pu : pu + width]
+    return out
+
+
+def _filter(sinogram: np.ndarray, kind: str = "shepp-logan") -> np.ndarray:
+    """FBP ramp filter along the detector rows with selectable window."""
     width = sinogram.shape[-1]
     size = int(2 ** np.ceil(np.log2(2 * width)))
-    f = np.fft.rfftfreq(size)
-    ramp = np.abs(f) * np.sinc(f)  # |f| (cycles/pixel) times the Shepp-Logan window
+    f = np.fft.rfftfreq(size)  # cycles/pixel in [0, 0.5]
+    omega = 2.0 * np.pi * f  # radians/pixel in [0, pi]
+    if kind == "shepp-logan":
+        window = np.sinc(f)  # sin(pi*f)/(pi*f) = sinc(omega/2 / pi)
+    elif kind == "ram-lak":
+        window = np.ones_like(f)
+    elif kind == "cosine":
+        window = np.cos(0.5 * omega)
+    elif kind == "hamming":
+        window = 0.54 + 0.46 * np.cos(omega)
+    elif kind == "hann":
+        window = 0.5 * (1.0 + np.cos(omega))
+    else:
+        raise ValueError(f"unknown FBP filter {kind!r}")
+    ramp = np.abs(f) * window
     spectrum = np.fft.rfft(sinogram, n=size, axis=-1) * ramp
     return np.fft.irfft(spectrum, n=size, axis=-1)[..., :width].astype(np.float32)
+
+
+def _tv_denoise_3d(volume: np.ndarray, weight: float, steps: int = 8) -> np.ndarray:
+    """Fast 3D Chambolle ROF TV denoising (mimics iterative/TV-regularized CT textures)."""
+    v = volume.astype(np.float32, copy=False)
+    scale = max(float(np.std(v)), 1e-6)
+    lam = float(weight) * scale
+    if lam <= 0:
+        return v
+    px = np.zeros_like(v)
+    py = np.zeros_like(v)
+    pz = np.zeros_like(v)
+    tau = 0.125
+    for _ in range(steps):
+        div = np.zeros_like(v)
+        div[:, :, :-1] += px[:, :, :-1]
+        div[:, :, 1:] -= px[:, :, :-1]
+        div[:, :-1, :] += py[:, :-1, :]
+        div[:, 1:, :] -= py[:, :-1, :]
+        div[:-1, :, :] += pz[:-1, :, :]
+        div[1:, :, :] -= pz[:-1, :, :]
+        u = v + lam * div
+        gx = np.zeros_like(v)
+        gy = np.zeros_like(v)
+        gz = np.zeros_like(v)
+        gx[:, :, :-1] = u[:, :, 1:] - u[:, :, :-1]
+        gy[:, :-1, :] = u[:, 1:, :] - u[:, :-1, :]
+        gz[:-1, :, :] = u[1:, :, :] - u[:-1, :, :]
+        norm = np.sqrt(gx * gx + gy * gy + gz * gz)
+        denom = 1.0 + tau * norm / lam
+        px = (px + tau * gx / lam) / denom
+        py = (py + tau * gy / lam) / denom
+        pz = (pz + tau * gz / lam) / denom
+    div = np.zeros_like(v)
+    div[:, :, :-1] += px[:, :, :-1]
+    div[:, :, 1:] -= px[:, :, :-1]
+    div[:, :-1, :] += py[:, :-1, :]
+    div[:, 1:, :] -= py[:, :-1, :]
+    div[:-1, :, :] += pz[:-1, :, :]
+    div[1:, :, :] -= pz[:-1, :, :]
+    return (v + lam * div).astype(volume.dtype)
 
 
 def motion_warp(labels: np.ndarray, scanner: Scanner, voxel_size: float, rng: np.random.Generator):
@@ -201,7 +281,7 @@ def motion_warp(labels: np.ndarray, scanner: Scanner, voxel_size: float, rng: np
     fiber's path and the sample's drift are smooth random walks over the
     steps, centered on the rest position, with the requested RMS size.
     """
-    from scipy.ndimage import distance_transform_edt, map_coordinates
+    from scipy.ndimage import distance_transform_edt, gaussian_filter, map_coordinates
 
     steps = max(int(scanner.motion_steps), 1)
     count = int(labels.max())
@@ -226,7 +306,7 @@ def motion_warp(labels: np.ndarray, scanner: Scanner, voxel_size: float, rng: np
         shift = np.zeros((3,) + labels.shape, dtype=np.float32)
         if fibers is not None:
             for axis in range(3):
-                shift[axis] = fibers[step, :, axis].astype(np.float32)[owner]
+                shift[axis] = gaussian_filter(fibers[step, :, axis].astype(np.float32)[owner], sigma=0.75)
         if drift is not None:
             shift += drift[step].astype(np.float32)[:, None, None, None]
         # A voxel shows what was a shift behind it.

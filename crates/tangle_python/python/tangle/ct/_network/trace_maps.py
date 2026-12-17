@@ -21,7 +21,7 @@ usage (scoring against the truth): see score_trace.py
 import numpy as np
 from scipy.spatial import cKDTree
 
-from .maps import DIRECTION, FIBER, OFFSET, RADIUS
+from .maps import DIRECTION, FIBER, HEAT, OFFSET, RADIUS
 
 # Tuned on the network's own maps (r19; 34 test scans, then all 9 test sets): short steps, a tight look-ahead and
 # strict direction agreement keep a track from stepping onto a fiber that crosses it, the main loss on dense
@@ -59,19 +59,22 @@ def vote_cells(maps: np.ndarray, origin=(0, 0, 0), window=None):
     fiber = maps[FIBER][0][window] > 0.5
     z, y, x = np.nonzero(fiber)
     z, y, x = z + window[0].start, y + window[1].start, x + window[2].start
+    heat = np.clip(maps[HEAT][0][z, y, x].astype(np.float64), 0.0, 1.0)
+    weight = 0.25 + 0.75 * heat  # centerline-adjacent voxels carry more weight than outer rims / noisy fringes
     offset = maps[OFFSET][:, z, y, x].T.astype(np.float64)
-    tensor = maps[DIRECTION][:, z, y, x].T.astype(np.float64)
+    tensor = maps[DIRECTION][:, z, y, x].T.astype(np.float64) * weight[:, None]
     votes = np.stack([x + origin[2], y + origin[1], z + origin[0]], axis=1) + 0.5 + offset
     cell = np.floor(votes).astype(np.int64) + 1024  # room for votes a little outside the volume
     key = (cell[:, 0] * 8192 + cell[:, 1]) * 8192 + cell[:, 2]
-    return merge_cells(key, np.ones(len(key), np.int64), votes, tensor, maps[RADIUS][0][z, y, x].astype(np.float64))
+    radius = maps[RADIUS][0][z, y, x].astype(np.float64) * weight
+    return merge_cells(key, weight, votes * weight[:, None], tensor, radius)
 
 
 def merge_cells(key, count, position, tensor, radius):
     """Sum rows that share a cell key."""
     unique, inverse = np.unique(key, return_inverse=True)
     n = len(unique)
-    sums = [np.zeros(n, np.int64), np.zeros((n, 3)), np.zeros((n, 6)), np.zeros(n)]
+    sums = [np.zeros(n, np.float64), np.zeros((n, 3)), np.zeros((n, 6)), np.zeros(n)]
     for total, part in zip(sums, (count, position, tensor, radius)):
         np.add.at(total, inverse, part)
     return (unique, *sums)

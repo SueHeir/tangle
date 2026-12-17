@@ -169,3 +169,149 @@ def test_three_way_call_starts_from_a_bond_point_network():
     target = maps.class_target({"fiber": fiber, "binder": binder})
     assert target[0, 0, 0, 0] == 1 and target[0, 0, 0, 1] == 2 and target[0, 1, 1, 1] == 0
     assert old.head.out_channels == maps.HEAD_CHANNELS
+
+
+def test_res_unet_forward_aux_widen_and_legacy_load(tmp_path):
+    torch = pytest.importorskip("torch")
+    from tangle.ct._network import maps
+
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 16, 16, 16)
+    code = torch.zeros(1, maps.HINT_CODE)
+
+    # New res architecture: forward, deep supervision aux, widen preserves output, save/load round-trip
+    res = maps.UNet3D(base=8, condition=True, arch="res").eval()
+    with torch.no_grad():
+        out, aux = res.forward_with_aux(x, code)
+    assert out.shape == (1, maps.HEAD_CHANNELS, 16, 16, 16)
+    assert [a.shape for _, a in aux] == [(1, 4, 4, 4, 4), (1, 4, 8, 8, 8)]
+    wide = maps.widen(res, 16).eval()
+    with torch.no_grad():
+        assert torch.allclose(wide(x, code), out, atol=1e-4)
+    p_res = tmp_path / "res.pt"
+    torch.save({"model": res.state_dict(), "base": 8, "arch": "res", "layout": "classes"}, p_res)
+    reloaded = maps.load(p_res, "cpu").eval()
+    assert reloaded.arch == "res"
+    with torch.no_grad():
+        assert torch.allclose(reloaded(x, code), out, atol=1e-5)
+
+    # Legacy plain architecture checkpoint (without "arch" key) still loads cleanly
+    plain = maps.UNet3D(base=8, condition=True, arch="plain").eval()
+    p_plain = tmp_path / "plain.pt"
+    torch.save({"model": plain.state_dict(), "base": 8, "layout": "classes"}, p_plain)
+    reloaded_plain = maps.load(p_plain, "cpu").eval()
+    assert reloaded_plain.arch == "plain"
+    with torch.no_grad():
+        assert torch.allclose(reloaded_plain(x, code), plain(x, code), atol=1e-5)
+
+
+def test_full_3d_octahedral_augment_equivariance():
+    pytest.importorskip("torch")
+    from tangle.ct._network import maps
+
+    # Single fiber voxel at (x=1, y=2, z=3) with known offset and tangent t
+    t = np.array([0.2, -0.5, 0.84261498], dtype=np.float32)
+    t /= np.linalg.norm(t)
+    off = np.array([0.7, -1.2, 0.4], dtype=np.float32)
+    sample = {
+        "image": np.zeros((1, 6, 6, 6), np.float32),
+        "offset": np.zeros((3, 6, 6, 6), np.float32),
+        "direction": np.zeros((6, 6, 6, 6), np.float32),
+    }
+    sample["image"][0, 3, 2, 1] = 1.0
+    sample["offset"][:, 3, 2, 1] = off
+    sample["direction"][:, 3, 2, 1] = [t[0]**2, t[1]**2, t[2]**2, t[0]*t[1], t[0]*t[2], t[1]*t[2]]
+    for perm in maps._PERMS_3D:
+        permuted = maps.permute_axes(sample, perm)
+        zz, yy, xx = np.nonzero(permuted["image"][0] > 0.5)
+        z, y, x = int(zz[0]), int(yy[0]), int(xx[0])
+        old_xyz = (1, 2, 3)
+        assert (x, y, z) == tuple(old_xyz[p] for p in perm)
+        assert np.allclose(permuted["offset"][:, z, y, x], off[list(perm)])
+        tp = t[list(perm)]
+        expected_dir = np.array([tp[0]**2, tp[1]**2, tp[2]**2, tp[0]*tp[1], tp[0]*tp[2], tp[1]*tp[2]])
+        assert np.allclose(permuted["direction"][:, z, y, x], expected_dir, atol=1e-6)
+
+
+def test_nearest_points_preserves_own_fiber_at_contacts_and_thick_rims():
+    sys.path.insert(0, str(EXAMPLES))
+    import make_data
+
+    # Fiber 1 along x at (y=20, z=20) with radius 14 (d=28); Fiber 2 along x at (y=36, z=20) with radius 2.
+    # A voxel of fiber 1 at y=33.5 is distance 13.5 from fiber 1 (> old REACH=12) and only 2.5 from fiber 2!
+    x = np.arange(0.5, 40.0, 0.5, dtype=np.float32)
+    pos1 = np.stack([x, np.full_like(x, 20.0), np.full_like(x, 20.0)], axis=1)
+    pos2 = np.stack([x, np.full_like(x, 36.0), np.full_like(x, 20.0)], axis=1)
+    pos = np.vstack([pos1, pos2])
+    fid = np.concatenate([np.full(len(pos1), 1, np.int32), np.full(len(pos2), 2, np.int32)])
+    labels = np.zeros((40, 40, 40), np.int32)
+    labels[20, 33, 10] = 1  # outer rim of thick fiber 1, right next to fiber 2
+    labels[20, 36, 10] = 2
+    near = make_data.nearest_points(labels.shape, pos, labels, fid)
+    assert make_data.REACH >= 18.0
+    assert near[20, 33, 10] >= 0 and fid[near[20, 33, 10]] == 1
+    assert near[20, 36, 10] >= 0 and fid[near[20, 36, 10]] == 2
+
+
+def test_scanner_filters_paganin_and_tv():
+    from tangle.ct._scanner import Scanner, acquire
+
+    vol = np.zeros((16, 24, 24), np.float32)
+    vol[:, 9:15, 9:15] = 0.02
+    for filt in ("shepp-logan", "ram-lak", "cosine", "hamming", "hann"):
+        sc = Scanner(photons=2000.0, angles=24, filter=filt, propagation=2.0, delta_beta=5.0,
+                     paganin_alpha=0.5 if filt == "hann" else 0.0,
+                     tv_weight=0.15 if filt == "cosine" else 0.0)
+        rec = acquire(vol, sc, np.random.default_rng(0))
+        assert rec.shape == vol.shape and np.isfinite(rec).all()
+        assert rec[:, 11:13, 11:13].mean() > rec[:, 1:4, 1:4].mean()
+
+
+def test_heat_weighted_vote_cells():
+    pytest.importorskip("torch")
+    from tangle.ct._network import maps, trace_maps
+
+    m = np.zeros((maps.CHANNELS, 8, 8, 8), np.float32)
+    m[maps.FIBER, 4, 4, 4] = 0.9
+    m[maps.HEAT, 4, 4, 4] = 1.0  # weight 1.0 -> votes to (4.5, 4.5, 4.5)
+    m[maps.RADIUS, 4, 4, 4] = 5.0
+    m[maps.FIBER, 4, 4, 5] = 0.9
+    m[maps.HEAT, 4, 4, 5] = 0.0  # weight 0.25 -> votes to (4.9, 4.5, 4.5)
+    m[maps.OFFSET.start, 4, 4, 5] = -0.6
+    m[maps.RADIUS, 4, 4, 5] = 1.0
+    key, count, pos, _, rad = trace_maps.vote_cells(m)
+    assert len(key) == 1
+    assert count[0] == pytest.approx(1.25)
+    # Heat-weighted mean radius = (5.0 * 1.0 + 1.0 * 0.25) / 1.25 = 4.2 (not unweighted 3.0)
+    assert (rad[0] / count[0]) == pytest.approx(4.2)
+
+
+def test_loss_terms_with_deep_supervision_and_high_vf_settings():
+    torch = pytest.importorskip("torch")
+    from tangle.ct._network import maps
+
+    sys.path.insert(0, str(EXAMPLES))
+    import mixed
+
+    s = mixed.high_vf_settings(500_001)
+    assert s["family"] == "highvf" and 0.30 <= s["total"] <= 0.55
+    assert s["scanner"]["filter"] in ("shepp-logan", "ram-lak", "cosine", "hamming", "hann")
+
+    net = maps.UNet3D(base=8, arch="res")
+    x = torch.randn(1, 1, 16, 16, 16)
+    out, aux = net.forward_with_aux(x)
+    batch = {
+        "heat": torch.rand(1, 1, 16, 16, 16),
+        "offset": torch.randn(1, 3, 16, 16, 16),
+        "direction": torch.zeros(1, 6, 16, 16, 16),
+        "own": (torch.rand(1, 1, 16, 16, 16) > 0.7).float(),
+        "fiber": (torch.rand(1, 1, 16, 16, 16) > 0.7).float(),
+        "binder": (torch.rand(1, 1, 16, 16, 16) > 0.95).float(),
+        "radius": torch.full((1, 1, 16, 16, 16), float(np.log(4.0))),
+    }
+    batch["direction"][:, 0] = 1.0  # unit tangent along x
+    terms = maps.loss_terms(out, batch, aux_outs=aux)
+    assert set(terms) == {"heat", "offset", "direction", "radius", "classes", "aux"}
+    total = sum(terms.values())
+    total.backward()
+    assert all(torch.isfinite(v) for v in terms.values())

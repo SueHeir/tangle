@@ -153,10 +153,12 @@ def levels(volume: np.ndarray) -> tuple[float, float]:
 
 def normalize(volume: np.ndarray, grey: tuple[float, float] | None = None) -> np.ndarray:
     """The scan as float32 with the void near 0 and bright fibers near 1 (robust percentiles).
-    Tiles of one scan pass the whole scan's ``grey`` levels, so they all scale alike."""
+    Tiles of one scan pass the whole scan's ``grey`` levels, so they all scale alike.
+    Extreme bright-dust outliers are clamped to [-5, 10] so Conv3d activations stay well-behaved."""
     v = volume.astype(np.float32)
     low, high = grey or levels(v)
-    return (v - np.float32(low)) / np.float32(max(high - low, 1e-6))
+    scaled = (v - np.float32(low)) / np.float32(max(high - low, 1e-6))
+    return np.clip(scaled, np.float32(-5.0), np.float32(10.0))
 
 
 def _binder(data, window, shape):
@@ -211,7 +213,11 @@ def targets(data, window=None) -> dict:
     }
 
 
-# Vector-component fixes for the 16 xy symmetries and the z flip (arrays (C, z, y, x)).
+# Vector-component fixes for the 48 octahedral 3D symmetries (all 6 axis permutations x 8 sign flips; arrays (C, z, y, x)).
+_DIR_INDEX = {(0, 0): 0, (1, 1): 1, (2, 2): 2, (0, 1): 3, (1, 0): 3, (0, 2): 4, (2, 0): 4, (1, 2): 5, (2, 1): 5}
+_DIR_PAIRS = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
+
+
 def flip(sample: dict, axis: int) -> dict:
     """Mirror along x (axis 0), y (1) or z (2) of the (x, y, z) components."""
     array_axis = {0: -1, 1: -2, 2: -3}[axis]
@@ -223,15 +229,34 @@ def flip(sample: dict, axis: int) -> dict:
     return out
 
 
-def swap_xy(sample: dict) -> dict:
-    out = {k: np.swapaxes(v, -1, -2) for k, v in sample.items()}  # views, as in flip
-    out["offset"] = out["offset"][[1, 0, 2]]
-    out["direction"] = out["direction"][[1, 0, 2, 3, 5, 4]]
+def permute_axes(sample: dict, perm: tuple[int, int, int]) -> dict:
+    """Permute (x, y, z) axes by ``perm``: new axis ``i`` comes from old axis ``perm[i]``."""
+    if perm == (0, 1, 2):
+        return sample
+    # Array spatial axes are (z, y, x) = (2, 1, 0) in (x, y, z) indexing.
+    spatial = tuple(2 - perm[2 - k] for k in range(3))
+    out = {}
+    for k, v in sample.items():
+        lead = tuple(range(v.ndim - 3))
+        out[k] = np.transpose(v, lead + tuple(v.ndim - 3 + a for a in spatial))
+    out["offset"] = out["offset"][list(perm)]
+    dir_perm = [_DIR_INDEX[(perm[a], perm[b])] for a, b in _DIR_PAIRS]
+    out["direction"] = out["direction"][dir_perm]
     return out
 
 
-def augment(sample: dict, rng: np.random.Generator) -> dict:
-    if rng.random() < 0.5:
+def swap_xy(sample: dict) -> dict:
+    return permute_axes(sample, (1, 0, 2))
+
+
+_PERMS_3D = ((0, 1, 2), (1, 0, 2), (0, 2, 1), (2, 0, 1), (1, 2, 0), (2, 1, 0))
+
+
+def augment(sample: dict, rng: np.random.Generator, full_3d: bool = True) -> dict:
+    """Random 3D octahedral symmetry (48 symmetries when ``full_3d``, else 16 xy-plane symmetries)."""
+    if full_3d:
+        sample = permute_axes(sample, _PERMS_3D[int(rng.integers(0, 6))])
+    elif rng.random() < 0.5:
         sample = swap_xy(sample)
     for axis in range(3):
         if rng.random() < 0.5:
@@ -247,20 +272,85 @@ def block(cin, cout, groups=None):
     )
 
 
+class ResBlock3D(nn.Module):
+    """Two 3x3x3 Conv-GroupNorm-SiLU layers with a residual skip connection."""
+
+    def __init__(self, cin: int, cout: int, groups: int | None = None):
+        super().__init__()
+        groups = groups or min(8, cout // 4)
+        self.conv1 = nn.Conv3d(cin, cout, 3, padding=1, bias=False)
+        self.norm1 = nn.GroupNorm(groups, cout)
+        self.act = nn.SiLU(inplace=True)
+        self.conv2 = nn.Conv3d(cout, cout, 3, padding=1, bias=False)
+        self.norm2 = nn.GroupNorm(groups, cout)
+        self.skip = nn.Identity() if cin == cout else nn.Conv3d(cin, cout, 1, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.act(self.norm1(self.conv1(x)))
+        h = self.norm2(self.conv2(h))
+        return self.act(h + self.skip(x))
+
+
+class UpBlock3D(nn.Module):
+    """Trilinear 2x upsample followed by a 3x3x3 conv (avoids ConvTranspose3d checkerboard artifacts)."""
+
+    def __init__(self, cin: int, cout: int):
+        super().__init__()
+        self.conv = nn.Conv3d(cin, cout, 3, padding=1, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv(F.interpolate(x, scale_factor=2.0, mode="trilinear", align_corners=False))
+
+
+class SplitHead(nn.Module):
+    """Separate geometry (heat, offset, direction, radius) and semantic (fiber, binder, void) heads
+    reassembled into the standard 14-channel layout."""
+
+    def __init__(self, cin: int, channels: int = HEAD_CHANNELS, groups: int | None = None):
+        super().__init__()
+        self.out_channels = channels
+        groups = groups or min(8, cin // 4)
+        self.geo = nn.Sequential(
+            nn.Conv3d(cin, cin, 3, padding=1, bias=False), nn.GroupNorm(groups, cin), nn.SiLU(inplace=True),
+            nn.Conv3d(cin, 11, 1),  # heat (0), offset (1-3), direction (4-9), radius (11)
+        )
+        self.sem = nn.Sequential(
+            nn.Conv3d(cin, cin, 3, padding=1, bias=False), nn.GroupNorm(groups, cin), nn.SiLU(inplace=True),
+            nn.Conv3d(cin, channels - 11, 1),  # fiber (10), binder (12), void (13)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        g, s = self.geo(x), self.sem(x)
+        # Reassemble into [0..9: geo[:10], 10: fiber=s[:,0:1], 11: radius=g[:,10:11], 12..: binder/void=s[:,1:]]
+        return torch.cat([g[:, :10], s[:, 0:1], g[:, 10:11], s[:, 1:]], dim=1)
+
+
 class UNet3D(nn.Module):
     def __init__(self, base: int = 16, levels: int = 4, channels: int = HEAD_CHANNELS, group_sizes=None,
-                 condition: bool = False, code_size: int = HINT_CODE):
+                 condition: bool = False, code_size: int = HINT_CODE, arch: str = "res"):
         """``group_sizes``: channels per norm group at each level (default: 8 groups, at least 4 channels each);
-        a widened network keeps its source's group sizes, so the old channels stay in groups of their own."""
+        a widened network keeps its source's group sizes, so the old channels stay in groups of their own.
+        ``arch``: ``"res"`` (residual blocks, trilinear+conv upsampling, split geo/semantic heads, deep supervision
+        aux heads) or ``"plain"`` (legacy layout for loading pre-existing checkpoints)."""
         super().__init__()
+        self.arch = arch
         widths = [base * 2**k for k in range(levels + 1)]
         self.group_sizes = list(group_sizes) if group_sizes else None
         g = [w // group_sizes[k] for k, w in enumerate(widths)] if group_sizes else [None] * len(widths)
-        self.down = nn.ModuleList([block(1, widths[0], g[0])] + [block(widths[k], widths[k + 1], g[k + 1])
-                                                                 for k in range(levels)])
-        self.up = nn.ModuleList([nn.ConvTranspose3d(widths[k + 1], widths[k], 2, stride=2) for k in range(levels)])
-        self.merge = nn.ModuleList([block(2 * widths[k], widths[k], g[k]) for k in range(levels)])
-        self.head = nn.Conv3d(widths[0], channels, 1)
+        make_block = ResBlock3D if arch == "res" else block
+        self.down = nn.ModuleList([make_block(1, widths[0], g[0])] + [make_block(widths[k], widths[k + 1], g[k + 1])
+                                                                      for k in range(levels)])
+        if arch == "res":
+            self.up = nn.ModuleList([UpBlock3D(widths[k + 1], widths[k]) for k in range(levels)])
+            self.merge = nn.ModuleList([ResBlock3D(2 * widths[k], widths[k], g[k]) for k in range(levels)])
+            self.head = SplitHead(widths[0], channels, g[0])
+            # Deep supervision aux heads at decoder levels 1 (1/2 scale) and 2 (1/4 scale): heat + 3-way classes
+            self.aux = nn.ModuleList([nn.Conv3d(widths[k], 4, 1) for k in range(1, min(3, levels))])
+        else:
+            self.up = nn.ModuleList([nn.ConvTranspose3d(widths[k + 1], widths[k], 2, stride=2) for k in range(levels)])
+            self.merge = nn.ModuleList([block(2 * widths[k], widths[k], g[k]) for k in range(levels)])
+            self.head = nn.Conv3d(widths[0], channels, 1)
+            self.aux = None
         # Optional conditioning on what the user says about the scan (``size_code``): a small network turns the
         # code into a per-channel scale and shift after every block (FiLM). Its last layer starts at zero, so a
         # conditioned network starts out computing exactly what the network it was made from computes.
@@ -271,7 +361,7 @@ class UNet3D(nn.Module):
             nn.init.zeros_(self.film[-1].weight)
             nn.init.zeros_(self.film[-1].bias)
 
-    def forward(self, x, code=None):
+    def _run(self, x, code=None):
         films = None
         if self.condition:
             if code is None:
@@ -289,25 +379,72 @@ class UNet3D(nn.Module):
             x = apply(layer(x if k == 0 else F.max_pool3d(x, 2)), k)
             skips.append(x)
         x = skips.pop()
+        aux_outs = []
         for k in reversed(range(len(self.up))):
             x = apply(self.merge[k](torch.cat([self.up[k](x), skips.pop()], dim=1)), len(self.down) + k)
-        return self.head(x)
+            if self.aux is not None and 1 <= k <= len(self.aux):
+                aux_outs.append((k, self.aux[k - 1](x)))
+        return self.head(x), aux_outs
+
+    def forward(self, x, code=None):
+        return self._run(x, code)[0]
+
+    def forward_with_aux(self, x, code=None):
+        """Return ``(out, aux_outs)`` where ``aux_outs`` is a list of ``(level, logits_4ch)`` for deep supervision."""
+        return self._run(x, code)
 
 
-def loss_terms(out: torch.Tensor, batch: dict) -> dict:
+def _soft_dice_loss(prob: torch.Tensor, target: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
+    """Per-batch soft Dice loss on a single class probability map (N, z, y, x)."""
+    inter = (prob * target).sum(dim=(1, 2, 3))
+    denom = prob.sum(dim=(1, 2, 3)) + target.sum(dim=(1, 2, 3))
+    # Only average over batch items where the class is present or predicted, avoiding NaN on empty crops.
+    return (1.0 - (2.0 * inter + eps) / (denom + eps)).mean()
+
+
+def loss_terms(out: torch.Tensor, batch: dict, aux_outs=None) -> dict:
     heat = batch["heat"]
     weight = 1.0 + 9.0 * (heat > 0.1)
     own = batch["own"]
     n_own = own.sum().clamp(min=1.0)
     fiber = batch["fiber"]
-    return {
+    binder = batch["binder"]
+    # Radius-normalized offset loss: a 0.5-voxel error on a thin 3.5-voxel fiber matters far more than on a
+    # 28-voxel fiber, matching the 0.5*r centerline F1 metric.
+    r_scale = torch.clamp(torch.exp(batch["radius"]), min=1.5)
+    offset_err = F.smooth_l1_loss(out[:, OFFSET] / r_scale, batch["offset"] / r_scale, reduction="none", beta=0.25)
+    # Direction MSE + unit-trace regularization (tr(t t^T) = 1).
+    pred_dir = out[:, DIRECTION]
+    dir_mse = ((pred_dir - batch["direction"]) ** 2 * own).sum() / (6 * n_own) * 10.0
+    trace_pen = (((pred_dir[:, 0] + pred_dir[:, 1] + pred_dir[:, 2] - 1.0) ** 2) * own[:, 0]).sum() / n_own
+    # 3-way weighted CE + soft Dice on fiber and binder (boosts thin binder menisci & webs).
+    logits = class_logits(out)
+    ce = (F.cross_entropy(logits, class_target(batch), reduction="none")
+          * (1.0 + FIBER_POSITIVE * fiber[:, 0] + BINDER_POSITIVE * binder[:, 0])).mean()
+    probs = torch.softmax(logits, dim=1)
+    dice = 0.5 * (_soft_dice_loss(probs[:, 1], fiber[:, 0]) + _soft_dice_loss(probs[:, 2], binder[:, 0]))
+    terms = {
         "heat": (F.binary_cross_entropy_with_logits(out[:, HEAT], heat, reduction="none") * weight).mean(),
-        "offset": (F.smooth_l1_loss(out[:, OFFSET], batch["offset"], reduction="none") * own).sum() / (3 * n_own),
-        "direction": ((out[:, DIRECTION] - batch["direction"]) ** 2 * own).sum() / (6 * n_own) * 10.0,
+        "offset": (offset_err * own).sum() / (3 * n_own),
+        "direction": dir_mse + 0.5 * trace_pen,
         "radius": (F.smooth_l1_loss(out[:, RADIUS], batch["radius"], reduction="none", beta=0.1) * own).sum() / n_own,
-        "classes": (F.cross_entropy(class_logits(out), class_target(batch), reduction="none")
-                    * (1.0 + FIBER_POSITIVE * fiber[:, 0] + BINDER_POSITIVE * batch["binder"][:, 0])).mean(),
+        "classes": ce + 0.5 * dice,
     }
+    if aux_outs:
+        aux_total = out.new_tensor(0.0)
+        for level, aux in aux_outs:
+            scale = 2 ** level
+            h_ds = F.avg_pool3d(heat, scale)
+            f_ds = (F.avg_pool3d(fiber, scale) > 0.25).float()
+            b_ds = (F.avg_pool3d(binder, scale) > 0.25).float()
+            t_ds = torch.where(f_ds[:, 0] > 0.5, 1, torch.where(b_ds[:, 0] > 0.5, 2, 0)).long()
+            w_ds = 1.0 + 9.0 * (h_ds > 0.1)
+            h_loss = (F.binary_cross_entropy_with_logits(aux[:, 0:1], h_ds, reduction="none") * w_ds).mean()
+            c_loss = (F.cross_entropy(aux[:, 1:4], t_ds, reduction="none")
+                      * (1.0 + FIBER_POSITIVE * f_ds[:, 0] + BINDER_POSITIVE * b_ds[:, 0])).mean()
+            aux_total = aux_total + (0.25 / level) * (h_loss + c_loss)
+        terms["aux"] = aux_total
+    return terms
 
 
 def class_logits(out: torch.Tensor) -> torch.Tensor:
@@ -322,14 +459,21 @@ def class_target(batch: dict) -> torch.Tensor:
 
 
 def load(path, device: str) -> nn.Module:
-    """A saved network (any layout) on ``device``; ``model.layout`` says which (see ``predict``)."""
+    """A saved network (any layout or arch) on ``device``; ``model.layout`` says which (see ``predict``)."""
     state = torch.load(path, map_location=device)
-    channels = state["model"]["head.weight"].shape[0]
-    film = [k for k in state["model"] if k.startswith("film.")]
-    model = UNet3D(base=state.get("base", 16), channels=channels, group_sizes=state.get("group_sizes"),
-                   condition=bool(film), code_size=state["model"]["film.0.weight"].shape[1] if film else SIZE_CODE
-                   ).to(device)
-    model.load_state_dict(state["model"])
+    weights = state["model"]
+    arch = state.get("arch") or ("res" if "head.geo.0.weight" in weights else "plain")
+    if arch == "res":
+        channels = 11 + weights["head.sem.3.weight"].shape[0]
+        base = state.get("base") or weights["down.0.conv1.weight"].shape[0]
+    else:
+        channels = weights["head.weight"].shape[0]
+        base = state.get("base", 16)
+    film = [k for k in weights if k.startswith("film.")]
+    model = UNet3D(base=base, channels=channels, group_sizes=state.get("group_sizes"),
+                   condition=bool(film), code_size=weights["film.0.weight"].shape[1] if film else SIZE_CODE,
+                   arch=arch).to(device)
+    model.load_state_dict(weights)
     layout = state.get("layout")
     if layout != "classes":  # the older layouts, told apart by their outputs where the checkpoint doesn't say
         layout = {14: "bondpoints"}.get(channels) or layout or {13: "types", 12: "fibers"}[channels]
@@ -383,9 +527,14 @@ def widen(small: nn.Module, base: int) -> nn.Module:
     and shift, while the new channels start with none. It keeps ``small``'s outputs and hint inputs: grow those
     first (train.py --init does) to widen a network from before the newer outputs or hints.
     """
+    arch = getattr(small, "arch", "plain")
     levels = len(small.down)
-    old_w = [small.down[0][0].out_channels * 2**k for k in range(levels)]
-    sizes = [w // small.down[k][1].num_groups for k, w in enumerate(old_w)]
+    if arch == "res":
+        old_w = [small.down[0].conv1.out_channels * 2**k for k in range(levels)]
+        sizes = [w // small.down[k].norm1.num_groups for k, w in enumerate(old_w)]
+    else:
+        old_w = [small.down[0][0].out_channels * 2**k for k in range(levels)]
+        sizes = [w // small.down[k][1].num_groups for k, w in enumerate(old_w)]
     new_w = [base * 2**k for k in range(levels)]
     if base <= old_w[0] or any(n % size for n, size in zip(new_w, sizes)):
         step = math.lcm(*(size // math.gcd(size, 2**k) for k, size in enumerate(sizes)))
@@ -395,7 +544,7 @@ def widen(small: nn.Module, base: int) -> nn.Module:
                          f"{', '.join(map(str, fits))}")
     condition = getattr(small, "condition", False)
     wide = UNet3D(base=base, channels=small.head.out_channels, group_sizes=sizes, condition=condition,
-                  code_size=small.film[0].in_features if condition else HINT_CODE)
+                  code_size=small.film[0].in_features if condition else HINT_CODE, arch=arch)
     small_state, wide_state = small.state_dict(), wide.state_dict()
     for name, target in wide_state.items():
         source = small_state[name]
@@ -414,14 +563,14 @@ def widen(small: nn.Module, base: int) -> nn.Module:
                 old_at, new_at = old_at + 2 * o, new_at + 2 * n
         elif target.ndim > 1:
             target[:, source.shape[1]:] = 0.0  # new inputs feed nothing yet
-            if name.startswith("merge.") and name.endswith(".0.weight"):
-                # the first conv of a merge block reads [upsampled, skip]: both halves move
+            if name.startswith("merge.") and (name.endswith(".0.weight") or name.endswith(".conv1.weight") or name.endswith(".skip.weight")):
+                # the first conv / skip of a merge block reads [upsampled, skip]: both halves move
                 k = int(name.split(".")[1])
                 o, n = old_w[k], new_w[k]
                 target[:, :n * 2] = 0.0
                 target[: source.shape[0], :o] = source[:, :o]
                 target[: source.shape[0], n:n + o] = source[:, o:]
-            elif name.startswith("up.") and name.endswith(".weight"):
+            elif arch == "plain" and name.startswith("up.") and name.endswith(".weight"):
                 # transposed conv: (in, out, ...)
                 target[source.shape[0]:] = 0.0
                 target[: source.shape[0], : source.shape[1]] = source

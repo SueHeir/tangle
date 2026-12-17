@@ -33,7 +33,7 @@ from maps import (HEAD_CHANNELS, HINT_CODE, VOID, UNet3D, augment, draw_hints, l
                   size_code, targets, widen)
 
 AMP = None  # autocast dtype on CUDA (set from --amp)
-WEIGHTS = {"heat": 1.0, "offset": 1.0, "direction": 1.0, "radius": 1.0, "classes": 1.0}
+WEIGHTS = {"heat": 1.0, "offset": 1.0, "direction": 1.0, "radius": 1.0, "classes": 1.0, "aux": 1.0}
 
 
 class _ReadOnce(dict):
@@ -54,17 +54,31 @@ class _ReadOnce(dict):
 
 class Crops(Dataset):
     def __init__(self, files, crop: int, per_volume: int, seed: int, train: bool = True, noise: float = 0.0,
-                 hint_rates: dict | None = None):
+                 hint_rates: dict | None = None, full_3d: bool = True, cache_size: int = 8):
         """``hint_rates``: ``draw_hints``' chances (blank, sizes, binder, extra) for training crops."""
         self.files, self.crop, self.per_volume, self.seed, self.train = files, crop, per_volume, seed, train
-        self.noise, self.hint_rates = noise, hint_rates or {}
+        self.noise, self.hint_rates, self.full_3d = noise, hint_rates or {}, full_3d
+        self._cache_size = max(int(cache_size), 0)
+        self._cache: dict[Path, _ReadOnce] = {}
+
+    def _load(self, path: Path) -> _ReadOnce:
+        if self._cache_size <= 0:
+            return _ReadOnce(np.load(path))
+        hit = self._cache.get(path)
+        if hit is not None:
+            return hit
+        if len(self._cache) >= self._cache_size:
+            self._cache.pop(next(iter(self._cache)))
+        data = _ReadOnce(np.load(path))
+        self._cache[path] = data
+        return data
 
     def __len__(self):
         return len(self.files) * self.per_volume
 
     def __getitem__(self, item):
         rng = np.random.default_rng((self.seed, item, int(time.time() * 1e3) if self.train else 0))
-        data = _ReadOnce(np.load(self.files[item // self.per_volume]))
+        data = self._load(self.files[item // self.per_volume])
         shape = data["volume"].shape
         low = [int(rng.integers(0, s - self.crop + 1)) if self.train else (s - self.crop) // 2 for s in shape]
         window = tuple(slice(l, l + self.crop) for l in low)
@@ -81,7 +95,7 @@ class Crops(Dataset):
         else:
             said = truth if (item // self.per_volume) % 2 == 0 else {}
         if self.train:
-            sample = augment(sample, rng)
+            sample = augment(sample, rng, full_3d=self.full_3d)
             # Grey level jitter: real scans differ in contrast and offset.
             sample["image"] = (sample["image"] * rng.uniform(0.8, 1.25) + rng.uniform(-0.1, 0.1)).astype(np.float32)
             if self.noise > 0 and rng.random() < 0.7:
@@ -109,11 +123,18 @@ def bare(model):
     return getattr(model, "module", model)
 
 
-def run_batch(model, batch, device):
+def run_batch(model, batch, device, deep_supervision: bool = False):
     batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+    net = bare(model)
+    code = batch["code"] if getattr(net, "condition", False) else None
     with torch.autocast("cuda", dtype=AMP or torch.float32, enabled=AMP is not None):
-        out = model(batch["image"], batch["code"]) if getattr(bare(model), "condition", False) else model(batch["image"])
-    terms = loss_terms(out.float(), batch)
+        if deep_supervision and getattr(net, "aux", None) is not None:
+            out, aux_outs = net.forward_with_aux(batch["image"], code) if model is net else (model(batch["image"], code) if code is not None else model(batch["image"]), None)
+        else:
+            out = model(batch["image"], code) if code is not None else model(batch["image"])
+            aux_outs = None
+    aux_f = [(lvl, a.float()) for lvl, a in aux_outs] if aux_outs else None
+    terms = loss_terms(out.float(), batch, aux_outs=aux_f)
     return sum(WEIGHTS[k] * v for k, v in terms.items()), terms
 
 
@@ -128,6 +149,11 @@ def main():
                         help="training crops per step (a big GPU sits partly idle on one 128^3 crop); validation "
                              "stays one crop at a time, so its loss compares across batch sizes")
     parser.add_argument("--base", type=int, default=16)
+    parser.add_argument("--arch", choices=["res", "plain"], default="res",
+                        help="network architecture: res (residual blocks, trilinear upsample, split heads, deep supervision) or plain (legacy)")
+    parser.add_argument("--no-deep-supervision", action="store_true", help="disable decoder deep supervision on res arch")
+    parser.add_argument("--ema", type=float, default=0.995, help="EMA weight decay (0 = off; validated and saved as best.pt)")
+    parser.add_argument("--no-full-3d", action="store_true", help="restrict augmentation to xy-plane symmetries (legacy)")
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument("--val-every", type=int, default=500)
@@ -210,17 +236,14 @@ def main():
 
     if args.init:
         source = load(args.init, "cpu")
-        args.base = source.down[0][0].out_channels
+        args.arch = getattr(source, "arch", "plain")
+        args.base = source.down[0].conv1.out_channels if args.arch == "res" else source.down[0][0].out_channels
         hints_in = source.film[0].in_features if getattr(source, "condition", False) else HINT_CODE
         if source.layout == "classes" and hints_in == HINT_CODE:
             model = source.to(device)
         elif source.layout in ("classes", "fibers", "bonds", "bondpoints"):
-            # a network with other outputs or a shorter hint: grow it into the 3-way layout. Every weight that
-            # still means the same is copied; new outputs start at "nothing here", new hint inputs start unread.
-            # Its fiber and binder logits become two of the 3-way call's, against a background logit of 0, so the
-            # softmax starts close to its old yes / no calls; a bondpoints network's bond-point channel (the
-            # background logit's place) is dropped.
-            model = UNet3D(base=args.base, group_sizes=source.group_sizes, condition=source.condition).to(device)
+            model = UNet3D(base=args.base, group_sizes=source.group_sizes, condition=source.condition,
+                           arch=args.arch).to(device)
             grown = model.state_dict()
             for name, value in source.state_dict().items():
                 target = grown[name].clone()
@@ -230,16 +253,15 @@ def main():
                     target.zero_()
                     target[tuple(slice(0, n) for n in value.shape)] = value
                 grown[name] = target
-            for new_channel in range(source.head.out_channels, HEAD_CHANNELS):
-                grown["head.bias"][new_channel] = -4.0
-            if source.layout != "classes":
-                grown["head.weight"][VOID] = 0.0
-                grown["head.bias"][VOID] = 0.0
+            if args.arch == "plain":
+                for new_channel in range(source.head.out_channels, HEAD_CHANNELS):
+                    grown["head.bias"][new_channel] = -4.0
+                if source.layout != "classes":
+                    grown["head.weight"][VOID] = 0.0
+                    grown["head.bias"][VOID] = 0.0
             model.load_state_dict(grown)
         else:
-            # a first-layout network: its body, and the head channels both layouts share (heatmap, offset,
-            # direction: the first 10); its void / fine / coarse logits do not fit the fiber and radius outputs
-            model = UNet3D(base=args.base, group_sizes=source.group_sizes).to(device)
+            model = UNet3D(base=args.base, group_sizes=source.group_sizes, arch=args.arch).to(device)
             weights = source.state_dict()
             head_w, head_b = weights.pop("head.weight"), weights.pop("head.bias")
             model.load_state_dict(weights, strict=False)
@@ -247,7 +269,7 @@ def main():
                 model.head.weight[:10] = head_w[:10]
                 model.head.bias[:10] = head_b[:10]
     else:
-        model = UNet3D(base=args.base).to(device)
+        model = UNet3D(base=args.base, arch=args.arch).to(device)
     if args.widen:  # after --init has grown the outputs and hint inputs, so the wide network has them all
         if not args.init:
             raise SystemExit("--widen widens the --init network: give --init too")
@@ -259,12 +281,16 @@ def main():
     step, best = 0, float("inf")
     if args.condition and not getattr(model, "condition", False):
         conditioned = UNet3D(base=args.base, channels=model.head.out_channels, group_sizes=model.group_sizes,
-                             condition=True).to(device)
+                             condition=True, arch=getattr(model, "arch", args.arch)).to(device)
         conditioned.load_state_dict(model.state_dict(), strict=False)
         model = conditioned
     if args.resume and (args.out / "last.pt").exists():
         state = torch.load(args.out / "last.pt", map_location=device)
         model.load_state_dict(state["model"])
+    ema_state = None
+    if args.ema > 0 and first:
+        ema_state = (state.get("ema") if (args.resume and (args.out / "last.pt").exists() and "ema" in state)
+                     else {k: v.detach().clone() for k, v in model.state_dict().items()})
     if shared:  # every process holds the same weights; the wrapper averages the gradients across GPUs
         model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[local] if cuda else None)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -303,7 +329,8 @@ def main():
             dist.broadcast_object_list(box, src=0)
             files = box[0]
         rates = {"blank": args.blank_rate, "sizes": args.size_rate, "binder": args.hint_rate, "extra": args.extra_rate}
-        crops = Crops(files, args.crop, 2, step * world + rank, noise=args.noise, hint_rates=rates)
+        crops = Crops(files, args.crop, 2, step * world + rank, noise=args.noise, hint_rates=rates,
+                      full_3d=not args.no_full_3d)
         # several GPUs: each takes its own share of the crops (the same number each, so they stay in step)
         share = (torch.utils.data.distributed.DistributedSampler(crops, num_replicas=world, rank=rank, seed=step)
                  if shared else None)
@@ -314,9 +341,10 @@ def main():
                             pin_memory=device.startswith("cuda"))
         model.train()
         tick = time.perf_counter()
+        use_ds = not args.no_deep_supervision and not shared and getattr(bare(model), "aux", None) is not None
         for batch in loader:
             waited += time.perf_counter() - tick
-            loss, terms = run_batch(model, batch, device)
+            loss, terms = run_batch(model, batch, device, deep_supervision=use_ds)
             optimizer.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
@@ -325,6 +353,14 @@ def main():
             scaler.update()
             scheduler.step()
             step += 1
+            if ema_state is not None:
+                decay = min(args.ema, (1.0 + step) / (10.0 + step))
+                with torch.no_grad():
+                    for k, v in bare(model).state_dict().items():
+                        if v.is_floating_point():
+                            ema_state[k].mul_(decay).add_(v.detach(), alpha=1.0 - decay)
+                        else:
+                            ema_state[k].copy_(v)
             refresh = args.refresh_every and step % args.refresh_every == 0
             window.append({k: v.detach() for k, v in terms.items()})  # read at the log line: no GPU wait per step
             if step % args.log_every == 0:
@@ -339,15 +375,25 @@ def main():
                 waited = 0.0
             if (step % args.val_every == 0 or step == args.steps) and first:
                 net = bare(model)  # validated and saved as one plain network, whatever trained it
+                saved_raw = None
+                if ema_state is not None:
+                    saved_raw = {k: v.detach().clone() for k, v in net.state_dict().items()}
+                    net.load_state_dict(ema_state)
                 net.eval()
                 with torch.no_grad():
                     vals = [run_batch(net, b, device) for b in val_loader]
                 val = float(np.mean([float(v[0]) for v in vals]))
                 parts = {k: np.mean([float(v[1][k]) for v in vals]) for k in vals[0][1]}
                 print(f"VAL step {step} loss {val:.4f} " + " ".join(f"{k} {v:.4f}" for k, v in parts.items()), flush=True)
-                state = {"model": net.state_dict(), "optimizer": optimizer.state_dict(),
-                         "scheduler": scheduler.state_dict(), "step": step, "best": min(best, val), "base": args.base, "condition": bool(getattr(net, "condition", False)), "layout": "classes",
+                state = {"model": {k: v.detach().clone() for k, v in net.state_dict().items()},
+                         "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
+                         "step": step, "best": min(best, val), "base": args.base,
+                         "arch": getattr(net, "arch", "plain"),
+                         "condition": bool(getattr(net, "condition", False)), "layout": "classes",
                          "group_sizes": net.group_sizes}
+                if saved_raw is not None:
+                    state["ema"] = state["model"]
+                    net.load_state_dict(saved_raw)
                 save(state, args.out / "last.pt")
                 if val < best:
                     best = val

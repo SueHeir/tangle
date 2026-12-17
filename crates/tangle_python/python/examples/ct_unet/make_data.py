@@ -50,7 +50,7 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial import cKDTree
 
-REACH = 12.0  # voxels: past every coarse fiber's long semi-axis
+REACH = 18.0  # voxels: past every coarse/oval fiber's long semi-axis (up to d=28 -> r=14) with heatmap margin
 
 
 def point_table(scan) -> dict:
@@ -78,8 +78,14 @@ def point_table(scan) -> dict:
     }
 
 
-def nearest_points(shape, pos: np.ndarray) -> np.ndarray:
-    """For each voxel center, the index of the nearest point within REACH (-1 beyond)."""
+def nearest_points(shape, pos: np.ndarray, labels: np.ndarray | None = None,
+                   fid: np.ndarray | None = None) -> np.ndarray:
+    """For each voxel center, the index of the nearest centerline point within REACH (-1 beyond).
+
+    When ``labels`` (1-based fiber id per voxel) and ``fid`` (1-based fiber id per centerline point) are given,
+    every fiber voxel is guaranteed to point to the nearest point on its *own* fiber even at touching contacts
+    or on the outer rim of thick fibers, so offset/direction/radius supervision is never dropped at contacts.
+    """
     tree = cKDTree(pos)
     nz, ny, nx = shape
     out = np.full(shape, -1, dtype=np.int32)
@@ -89,6 +95,19 @@ def nearest_points(shape, pos: np.ndarray) -> np.ndarray:
         d, i = tree.query(pts, distance_upper_bound=REACH)
         i[~np.isfinite(d)] = -1
         out[z] = i.reshape(ny, nx)
+    if labels is not None and fid is not None and len(pos):
+        need = (labels > 0) & ((out < 0) | (fid[np.maximum(out, 0)] != labels))
+        if need.any():
+            zz, yy, xx = np.nonzero(need)
+            vids = labels[zz, yy, xx]
+            for k in np.unique(vids):
+                span = np.nonzero(fid == k)[0]
+                if not len(span):
+                    continue
+                mine = vids == k
+                q = np.stack([xx[mine], yy[mine], zz[mine]], axis=1) + 0.5
+                _, local = cKDTree(pos[span]).query(q)
+                out[zz[mine], yy[mine], xx[mine]] = span[local]
     return out
 
 
@@ -476,6 +495,9 @@ def main() -> None:
     parser.add_argument("--networks", action="store_true",
                         help="random fiber networks, loosely aligned to fully random in 3D, wandering fibers and "
                              "twisted ribbons (networks_<index>; see mixed.networks_settings)")
+    parser.add_argument("--high-vf", action="store_true",
+                        help="high-volume-fraction (30-55%%) compacted composites, tight crossings, and bright webs "
+                             "(highvf_<index>; see mixed.high_vf_settings)")
     parser.add_argument("--empty", action="store_true",
                         help="fiber-free scans: heavy noise, and pure black regions (empty_<index>; see empty.py)")
     parser.add_argument("--edges", action="store_true",
@@ -496,7 +518,7 @@ def main() -> None:
         # Which settings family is a fixed function of the index, so reruns agree.
         family = ("varied" if args.varied else "pairs" if args.pairs else "hardpairs" if args.hard_pairs
                   else "mixed" if args.mixed else "bends" if args.bends else "networks" if args.networks
-                  else "empty" if args.empty else "edges" if args.edges
+                  else "highvf" if args.high_vf else "empty" if args.empty else "edges" if args.edges
                   else "scanned" if np.random.default_rng(index).random() < args.scanned_share else "dense_hard")
         name = f"{family}_{index}"
         target = args.out / f"{name}.npz"
@@ -514,12 +536,13 @@ def main() -> None:
                 scan, varied = edges.edges_scan(index, cache, check_overlaps=not args.no_overlap_check)
             elif family == "varied":
                 scan, varied = varied_scan(index, cache, check=not args.no_overlap_check)
-            elif family in ("mixed", "bends", "networks"):
+            elif family in ("mixed", "bends", "networks", "highvf"):
                 import mixed
 
                 scan, varied = mixed.mixed_scan(index, cache, check_overlaps=not args.no_overlap_check,
                                                 settings={"bends": mixed.bends_settings,
-                                                          "networks": mixed.networks_settings}.get(
+                                                          "networks": mixed.networks_settings,
+                                                          "highvf": mixed.high_vf_settings}.get(
                                                     family, mixed.mixed_settings))
             else:
                 settings = {"dense_hard": ex.dense_hard_settings, "pairs": pairs_settings,
@@ -540,17 +563,17 @@ def main() -> None:
             print(f"{name}: failed ({error})", flush=True)
             continue
         most = EASY_MAX_BINDER if family == "varied" and index >= EASY_FIRST else (
-            MIXED_MAX_BINDER if family in ("mixed", "bends", "networks", "edges") else None)
+            MIXED_MAX_BINDER if family in ("mixed", "bends", "networks", "highvf", "edges") else None)
         if most is not None and scan.binder_occupancy is not None and float((scan.binder_occupancy > 0.5).mean()) > most:
             print(f"{name}: skipped (binder {float((scan.binder_occupancy > 0.5).mean()):.1%} > {most:.0%})", flush=True)
             continue
-        made_here = family in ("mixed", "bends", "networks", "empty", "edges")  # rendered by mixed.py: its own point table (thinning fibers' radii)
+        made_here = family in ("mixed", "bends", "networks", "highvf", "empty", "edges")  # rendered by mixed.py: its own point table (thinning fibers' radii)
         table = scan.table if made_here else point_table(scan)
         fiber_free = family == "empty" or (family == "edges" and varied["field"]["kind"] != "fibers")
         if not len(table["pos"]) and not fiber_free:  # e.g. a sparse scan whose fibers all lie past a cut face
             print(f"{name}: skipped (no fibers in the volume)", flush=True)
             continue
-        near = (nearest_points(scan.volume.shape, table["pos"]) if len(table["pos"])
+        near = (nearest_points(scan.volume.shape, table["pos"], scan.labels, table["fid"]) if len(table["pos"])
                 else np.full(scan.volume.shape, -1, np.int32))
         extra = {}
         if made_here:

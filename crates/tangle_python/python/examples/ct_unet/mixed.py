@@ -49,6 +49,9 @@ BENDS_TEST = range(199_501, 199_549)
 NETWORKS_FIRST = 300_001  # networks_<index> (networks_settings): training from here up
 NETWORKS_VAL = range(299_001, 299_033)
 NETWORKS_TEST = range(299_501, 299_549)
+HIGH_VF_FIRST = 500_001  # highvf_<index> (high_vf_settings): 30-55% VF compacted composites & hard webs/crossings
+HIGH_VF_VAL = range(499_001, 499_033)
+HIGH_VF_TEST = range(499_501, 499_549)
 SEAMS_FIRST = 129_001  # mixed scans from here up may also have binder seams (val 129001-129032, test 129501-129548,
 # training from 130001); the scans below keep exactly what they were made with
 SEED = 1_000_000  # each scan's random stream is default_rng(SEED + index): no other family's seeds are met
@@ -161,6 +164,13 @@ def mixed_settings(index: int) -> dict:
         scanner["resolution"] = round(min(scanner["resolution"], max(1.0, 0.8 * min(packed))), 2)
     if scanner["matrix"]:
         scanner["photons"] = round(scanner["photons"] / (1.0 - scanner["matrix"] / float(bright.min())) ** 2)
+    # Reconstruction kernel, Paganin phase retrieval, and TV-denoising diversity (own stream: keeps earlier draws intact).
+    rr = np.random.default_rng([SEED + index, 17])
+    scanner["filter"] = str(rr.choice(["shepp-logan", "ram-lak", "cosine", "hamming", "hann"],
+                                      p=[0.45, 0.15, 0.15, 0.15, 0.10]))
+    scanner["paganin_alpha"] = (round(float(scanner["propagation"] * _log_uniform(rr, 0.1, 0.8)), 3)
+                                if scanner["propagation"] > 0 and rr.random() < 0.3 else 0.0)
+    scanner["tv_weight"] = round(float(_log_uniform(rr, 0.05, 0.35)), 3) if rr.random() < 0.25 else 0.0
     return {"index": index, "fill": fill, "total": round(total, 4), "orientation": orientation,
             "tilt": round(float(rng.uniform(0.05, 0.5)), 2), "aligned_axis": int(rng.integers(0, 3)),
             "types": types, "pockets": pockets, "binder": binder, "dust": dust, "edge": edge, "fov": fov,
@@ -265,6 +275,38 @@ def networks_settings(index: int) -> dict:
     fill = str(rng.choice(["sparse", "medium", "dense"], p=[0.25, 0.45, 0.3]))
     total = float(rng.uniform(*{"sparse": (0.02, 0.06), "medium": (0.06, 0.17), "dense": (0.17, 0.28)}[fill]))
     return {**s, **orient, "fill": fill, "total": round(total, 4), "types": types, "family": "networks"}
+
+
+def high_vf_settings(index: int) -> dict:
+    """``highvf_<index>``: high-volume-fraction (30-55%) compacted composites, tight stiff crossings, and
+    bright binder webs/menisci — the hardest packing regimes underrepresented in ``mixed``."""
+    s = mixed_settings(index)
+    rng = np.random.default_rng([SEED + index, 23])
+    total = float(rng.uniform(0.30, 0.55))
+    orientation = str(rng.choice(["planar", "biaxial", "aligned", "isotropic"], p=[0.35, 0.25, 0.25, 0.15]))
+    types = [dict(t) for t in s["types"]]
+    for t in types:
+        # High-VF structures pack cleanly when fibers are moderately straight or gently bent/layered.
+        if t["shape"] in ("curled", "wavy") and rng.random() < 0.7:
+            t["shape"] = str(rng.choice(["straight", "bent"]))
+            t["bend"] = round(_log_uniform(rng, 20.0, 200.0), 1)
+            t["bow"] = round(float(rng.uniform(0.0, 0.01)), 4)
+            t["curvature"] = round(float(rng.uniform(0.1, 0.4)), 2)
+        t["loops"] = 0.0
+    binder = s["binder"]
+    if binder is None and rng.random() < 0.65:
+        binder = {
+            "brightness": round(float(rng.uniform(0.5, 1.15)), 2),
+            "delta_beta": round(float(rng.uniform(4.0, 16.0)), 1),
+            "bonds": {
+                "shape": str(rng.choice(["meniscus", "meniscus", "bridge", "blob"])),
+                "probability": round(float(rng.uniform(0.4, 1.0)), 2),
+                "gap": round(float(rng.uniform(0.2, 1.5)), 2),
+                "radius_ratio": round(float(rng.uniform(0.6, 1.8)), 2),
+            },
+        }
+    return {**s, "fill": "high_vf", "total": round(total, 4), "orientation": orientation,
+            "types": types, "binder": binder, "pockets": [], "family": "highvf"}
 
 
 def _type_settings(rng, d: float, share: float, brightness: float) -> dict:
@@ -1184,7 +1226,10 @@ def render(truth, fibers: list[Fiber], s: dict) -> MixedScan:
                       propagation=sc["propagation"], fiber_motion=sc["fiber_motion"] * um, drift=sc["drift"] * um,
                       ring_strength=sc["ring_strength"], delta_beta=0.0,
                       angles=int(sc["angles"] * width) if sc["angles"] else None,
-                      beam_hardening=sc["beam_hardening"], slice_drift=sc["slice_drift"])
+                      beam_hardening=sc["beam_hardening"], slice_drift=sc["slice_drift"],
+                      filter=sc.get("filter", "shepp-logan"),
+                      paganin_alpha=sc.get("paganin_alpha", 0.0),
+                      tv_weight=sc.get("tv_weight", 0.0))
     srng = np.random.default_rng(s["seed"])
     warp = motion_warp(labels, scanner, voxel, srng) if (scanner.fiber_motion > 0 or scanner.drift > 0) else None
     attenuation = acquire(sample, scanner, srng, voxel, phase, warp) / fa
@@ -1199,8 +1244,11 @@ def render(truth, fibers: list[Fiber], s: dict) -> MixedScan:
         volume, out, grey = edges.finish(attenuation, s, (filled < 0.01) & (inside > 0.5), density,
                                          np.random.default_rng([s["seed"], 32]))
     else:
-        low, high = np.percentile(attenuation, [0.5, 99.5])
-        volume = np.clip((attenuation - low) / (high - low) * 65535, 0, 65535).astype(np.uint16)
+        # Exclude ultra-dense dust grains from the 99.5% ceiling so dense inclusions saturate cleanly at 65535
+        # instead of crushing the fibers' dynamic range.
+        quant_pool = attenuation[~debris] if debris.any() and (~debris).any() else attenuation
+        low, high = np.percentile(quant_pool, [0.5, 99.5])
+        volume = np.clip((attenuation - low) / max(high - low, 1e-6) * 65535, 0, 65535).astype(np.uint16)
 
     # The field of view's edge: no data beyond it (zero, or the void's grey).
     fov = s["fov"]
