@@ -324,22 +324,96 @@ class SplitHead(nn.Module):
         return torch.cat([g[:, :10], s[:, 0:1], g[:, 10:11], s[:, 1:]], dim=1)
 
 
+class _AttnBlock3D(nn.Module):
+    """Pre-norm multi-head self-attention + SiLU MLP block for 3D bottleneck tokens."""
+
+    def __init__(self, dim: int, heads: int = 8):
+        super().__init__()
+        self.heads = heads
+        self.norm1 = nn.LayerNorm(dim)
+        self.qkv = nn.Linear(dim, 3 * dim, bias=False)
+        self.proj = nn.Linear(dim, dim)
+        self.norm2 = nn.LayerNorm(dim)
+        self.mlp = nn.Sequential(nn.Linear(dim, 2 * dim), nn.SiLU(), nn.Linear(2 * dim, dim))
+        # Zero-init residual projections so the block starts as an exact identity at step 0.
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+        nn.init.zeros_(self.mlp[-1].weight)
+        nn.init.zeros_(self.mlp[-1].bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, n, c = x.shape
+        q, k, v = self.qkv(self.norm1(x)).chunk(3, dim=-1)
+        h = self.heads
+        q = q.view(b, n, h, c // h).transpose(1, 2)
+        k = k.view(b, n, h, c // h).transpose(1, 2)
+        v = v.view(b, n, h, c // h).transpose(1, 2)
+        y = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(b, n, c)
+        x = x + self.proj(y)
+        return x + self.mlp(self.norm2(x))
+
+
+def _pos_embed_3d(nz: int, ny: int, nx: int, dim: int, device, dtype) -> torch.Tensor:
+    """Dynamic 3D sinusoidal positional encoding for arbitrary (nz, ny, nx) bottleneck grids."""
+    # Split channels into 3 even bands for z, y, x.
+    cz = (dim // 6) * 2
+    cy = (dim // 6) * 2
+    cx = dim - cz - cy
+
+    def band(length: int, c: int) -> torch.Tensor:
+        half = c // 2
+        pos = torch.linspace(-1.0, 1.0, length, device=device, dtype=torch.float32)
+        freq = torch.exp(torch.linspace(0.0, math.log(10.0), half, device=device, dtype=torch.float32)) * math.pi
+        ang = pos[:, None] * freq[None, :]
+        return torch.cat([ang.sin(), ang.cos()], dim=-1)
+
+    ez = band(nz, cz)[:, None, None, :].expand(nz, ny, nx, cz)
+    ey = band(ny, cy)[None, :, None, :].expand(nz, ny, nx, cy)
+    ex = band(nx, cx)[None, None, :, :].expand(nz, ny, nx, cx)
+    pe = torch.cat([ez, ey, ex], dim=-1)
+    if pe.shape[-1] < dim:
+        pe = F.pad(pe, (0, dim - pe.shape[-1]))
+    return pe.reshape(1, nz * ny * nx, dim).to(dtype=dtype)
+
+
+class BottleneckAttn3D(nn.Module):
+    """Global 3D self-attention at the U-Net bottleneck (e.g. 8x8x8 = 512 tokens on 128^3 crops)."""
+
+    def __init__(self, dim: int, heads: int = 8, depth: int = 2):
+        super().__init__()
+        while dim % heads != 0 and heads > 1:
+            heads //= 2
+        self.blocks = nn.ModuleList([_AttnBlock3D(dim, heads=heads) for _ in range(depth)])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, nz, ny, nx = x.shape
+        tokens = x.flatten(2).transpose(1, 2)  # (B, N, C)
+        pe = _pos_embed_3d(nz, ny, nx, c, x.device, x.dtype)
+        h = tokens + pe
+        for blk in self.blocks:
+            h = blk(h)
+        # Subtract pe so the zero-init residual starts as exact identity on x.
+        return (h - pe).transpose(1, 2).reshape(b, c, nz, ny, nx)
+
+
 class UNet3D(nn.Module):
     def __init__(self, base: int = 16, levels: int = 4, channels: int = HEAD_CHANNELS, group_sizes=None,
                  condition: bool = False, code_size: int = HINT_CODE, arch: str = "res"):
         """``group_sizes``: channels per norm group at each level (default: 8 groups, at least 4 channels each);
         a widened network keeps its source's group sizes, so the old channels stay in groups of their own.
-        ``arch``: ``"res"`` (residual blocks, trilinear+conv upsampling, split geo/semantic heads, deep supervision
-        aux heads) or ``"plain"`` (legacy layout for loading pre-existing checkpoints)."""
+        ``arch``: ``"res_attn"`` (residual U-Net + 3D bottleneck self-attention), ``"res"`` (residual blocks,
+        trilinear+conv upsampling, split geo/semantic heads, deep supervision aux heads) or ``"plain"`` (legacy)."""
         super().__init__()
         self.arch = arch
+        is_res = arch in ("res", "res_attn")
         widths = [base * 2**k for k in range(levels + 1)]
         self.group_sizes = list(group_sizes) if group_sizes else None
         g = [w // group_sizes[k] for k, w in enumerate(widths)] if group_sizes else [None] * len(widths)
-        make_block = ResBlock3D if arch == "res" else block
+        make_block = ResBlock3D if is_res else block
         self.down = nn.ModuleList([make_block(1, widths[0], g[0])] + [make_block(widths[k], widths[k + 1], g[k + 1])
                                                                       for k in range(levels)])
-        if arch == "res":
+        self.bottleneck_attn = BottleneckAttn3D(widths[-1], heads=8, depth=2) if arch == "res_attn" else None
+        if is_res:
             self.up = nn.ModuleList([UpBlock3D(widths[k + 1], widths[k]) for k in range(levels)])
             self.merge = nn.ModuleList([ResBlock3D(2 * widths[k], widths[k], g[k]) for k in range(levels)])
             self.head = SplitHead(widths[0], channels, g[0])
@@ -378,6 +452,8 @@ class UNet3D(nn.Module):
             x = apply(layer(x if k == 0 else F.max_pool3d(x, 2)), k)
             skips.append(x)
         x = skips.pop()
+        if getattr(self, "bottleneck_attn", None) is not None:
+            x = self.bottleneck_attn(x)
         aux_outs = []
         for k in reversed(range(len(self.up))):
             x = apply(self.merge[k](torch.cat([self.up[k](x), skips.pop()], dim=1)), len(self.down) + k)
@@ -461,8 +537,12 @@ def load(path, device: str) -> nn.Module:
     """A saved network (any layout or arch) on ``device``; ``model.layout`` says which (see ``predict``)."""
     state = torch.load(path, map_location=device)
     weights = state["model"]
-    arch = state.get("arch") or ("res" if "head.geo.0.weight" in weights else "plain")
-    if arch == "res":
+    arch = state.get("arch") or (
+        "res_attn" if "bottleneck_attn.blocks.0.norm1.weight" in weights
+        else "res" if "head.geo.0.weight" in weights
+        else "plain"
+    )
+    if arch in ("res", "res_attn"):
         channels = 11 + weights["head.sem.3.weight"].shape[0]
         base = state.get("base") or weights["down.0.conv1.weight"].shape[0]
     else:

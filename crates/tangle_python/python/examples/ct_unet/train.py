@@ -159,7 +159,7 @@ def main():
                         help="training crops per step (a big GPU sits partly idle on one 128^3 crop); validation "
                              "stays one crop at a time, so its loss compares across batch sizes")
     parser.add_argument("--base", type=int, default=16)
-    parser.add_argument("--arch", choices=["res", "plain"], default="res",
+    parser.add_argument("--arch", choices=["res", "res_attn", "plain"], default="res",
                         help="network architecture: res (residual blocks, trilinear upsample, split heads, deep supervision) or plain (legacy)")
     parser.add_argument("--no-deep-supervision", action="store_true", help="disable decoder deep supervision on res arch")
     parser.add_argument("--ema", type=float, default=0.995, help="EMA weight decay (0 = off; validated and saved as best.pt)")
