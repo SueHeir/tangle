@@ -396,23 +396,96 @@ class BottleneckAttn3D(nn.Module):
         return (h - pe).transpose(1, 2).reshape(b, c, nz, ny, nx)
 
 
+class AxialAttn3D(nn.Module):
+    """3D Axial Self-Attention (Z, Y, X) for finer-scale feature maps (e.g. Level 3: 16x16x16 at 8x downsample).
+    Zero-initialized residual projections so it starts as an exact identity when initialized from res_attn."""
+
+    def __init__(self, dim: int, heads: int = 8):
+        super().__init__()
+        while dim % heads != 0 and heads > 1:
+            heads //= 2
+        self.heads = heads
+        self.norm_z = nn.LayerNorm(dim)
+        self.qkv_z = nn.Linear(dim, 3 * dim, bias=False)
+        self.proj_z = nn.Linear(dim, dim)
+        self.norm_y = nn.LayerNorm(dim)
+        self.qkv_y = nn.Linear(dim, 3 * dim, bias=False)
+        self.proj_y = nn.Linear(dim, dim)
+        self.norm_x = nn.LayerNorm(dim)
+        self.qkv_x = nn.Linear(dim, 3 * dim, bias=False)
+        self.proj_x = nn.Linear(dim, dim)
+        self.norm_mlp = nn.LayerNorm(dim)
+        self.mlp = nn.Sequential(nn.Linear(dim, 2 * dim), nn.SiLU(), nn.Linear(2 * dim, dim))
+        for layer in (self.proj_z, self.proj_y, self.proj_x, self.mlp[-1]):
+            nn.init.zeros_(layer.weight)
+            nn.init.zeros_(layer.bias)
+
+    def _axis_attn(self, x: torch.Tensor, norm, qkv, proj, axis: int) -> torch.Tensor:
+        # x: (B, C, D, H, W); attend along spatial axis (2=D, 3=H, 4=W)
+        perm = [0] + [a for a in (2, 3, 4) if a != axis] + [axis, 1]
+        inv = [0] * 5
+        for i, p in enumerate(perm):
+            inv[p] = i
+        t = x.permute(*perm).contiguous()  # (B, A1, A2, L, C)
+        b, a1, a2, L, c = t.shape
+        t2 = t.view(b * a1 * a2, L, c)
+        # 1D sinusoidal positional encoding along this axis
+        half = c // 2
+        pos = torch.linspace(-1.0, 1.0, L, device=x.device, dtype=torch.float32)
+        freq = torch.exp(torch.linspace(0.0, math.log(10.0), half, device=x.device, dtype=torch.float32)) * math.pi
+        ang = pos[:, None] * freq[None, :]
+        pe = torch.cat([ang.sin(), ang.cos()], dim=-1)
+        if pe.shape[-1] < c:
+            pe = F.pad(pe, (0, c - pe.shape[-1]))
+        pe = pe[None].to(dtype=t2.dtype)
+        q, k, v = qkv(norm(t2 + pe)).chunk(3, dim=-1)
+        h = self.heads
+        q = q.view(b * a1 * a2, L, h, c // h).transpose(1, 2)
+        k = k.view(b * a1 * a2, L, h, c // h).transpose(1, 2)
+        v = v.view(b * a1 * a2, L, h, c // h).transpose(1, 2)
+        y = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(b * a1 * a2, L, c)
+        t2 = t2 + proj(y)
+        return t2.view(b, a1, a2, L, c).permute(*inv).contiguous()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self._axis_attn(x, self.norm_z, self.qkv_z, self.proj_z, axis=2)
+        x = self._axis_attn(x, self.norm_y, self.qkv_y, self.proj_y, axis=3)
+        x = self._axis_attn(x, self.norm_x, self.qkv_x, self.proj_x, axis=4)
+        b, c, d, h, w = x.shape
+        t = x.flatten(2).transpose(1, 2)
+        t = t + self.mlp(self.norm_mlp(t))
+        return t.transpose(1, 2).reshape(b, c, d, h, w)
+
+
 class UNet3D(nn.Module):
     def __init__(self, base: int = 16, levels: int = 4, channels: int = HEAD_CHANNELS, group_sizes=None,
                  condition: bool = False, code_size: int = HINT_CODE, arch: str = "res"):
         """``group_sizes``: channels per norm group at each level (default: 8 groups, at least 4 channels each);
         a widened network keeps its source's group sizes, so the old channels stay in groups of their own.
-        ``arch``: ``"res_attn"`` (residual U-Net + 3D bottleneck self-attention), ``"res"`` (residual blocks,
+        ``arch``: ``"res_attn2"`` (res_attn + Level-3 3D axial attention + global-to-fine bottleneck gating),
+        ``"res_attn"`` (residual U-Net + 3D bottleneck self-attention), ``"res"`` (residual blocks,
         trilinear+conv upsampling, split geo/semantic heads, deep supervision aux heads) or ``"plain"`` (legacy)."""
         super().__init__()
         self.arch = arch
-        is_res = arch in ("res", "res_attn")
+        is_res = arch in ("res", "res_attn", "res_attn2")
         widths = [base * 2**k for k in range(levels + 1)]
         self.group_sizes = list(group_sizes) if group_sizes else None
         g = [w // group_sizes[k] for k, w in enumerate(widths)] if group_sizes else [None] * len(widths)
         make_block = ResBlock3D if is_res else block
         self.down = nn.ModuleList([make_block(1, widths[0], g[0])] + [make_block(widths[k], widths[k + 1], g[k + 1])
                                                                       for k in range(levels)])
-        self.bottleneck_attn = BottleneckAttn3D(widths[-1], heads=8, depth=2) if arch == "res_attn" else None
+        self.bottleneck_attn = BottleneckAttn3D(widths[-1], heads=8, depth=2) if arch in ("res_attn", "res_attn2") else None
+        self.level3_attn = AxialAttn3D(widths[-2], heads=8) if (arch == "res_attn2" and levels >= 2) else None
+        if arch == "res_attn2":
+            self.gate_widths = [widths[k] for k in range(min(3, levels))]
+            self.global_gate = nn.Sequential(
+                nn.Linear(widths[-1], 128), nn.SiLU(), nn.Linear(128, 2 * sum(self.gate_widths)),
+            )
+            nn.init.zeros_(self.global_gate[-1].weight)
+            nn.init.zeros_(self.global_gate[-1].bias)
+        else:
+            self.gate_widths = None
+            self.global_gate = None
         if is_res:
             self.up = nn.ModuleList([UpBlock3D(widths[k + 1], widths[k]) for k in range(levels)])
             self.merge = nn.ModuleList([ResBlock3D(2 * widths[k], widths[k], g[k]) for k in range(levels)])
@@ -454,9 +527,18 @@ class UNet3D(nn.Module):
         x = skips.pop()
         if getattr(self, "bottleneck_attn", None) is not None:
             x = self.bottleneck_attn(x)
+        gates = None
+        if getattr(self, "global_gate", None) is not None:
+            g_vec = x.mean(dim=(2, 3, 4))
+            gates = list(torch.split(self.global_gate(g_vec), [2 * w for w in self.gate_widths], dim=1))
         aux_outs = []
         for k in reversed(range(len(self.up))):
             x = apply(self.merge[k](torch.cat([self.up[k](x), skips.pop()], dim=1)), len(self.down) + k)
+            if k == len(self.up) - 1 and getattr(self, "level3_attn", None) is not None:
+                x = self.level3_attn(x)
+            if gates is not None and k < len(gates):
+                sc, sh = gates[k].chunk(2, dim=1)
+                x = x * (1 + sc[:, :, None, None, None]) + sh[:, :, None, None, None]
             if self.aux is not None and 1 <= k <= len(self.aux):
                 aux_outs.append((k, self.aux[k - 1](x)))
         return self.head(x), aux_outs
@@ -538,11 +620,12 @@ def load(path, device: str) -> nn.Module:
     state = torch.load(path, map_location=device)
     weights = state["model"]
     arch = state.get("arch") or (
-        "res_attn" if "bottleneck_attn.blocks.0.norm1.weight" in weights
+        "res_attn2" if "level3_attn.norm_z.weight" in weights
+        else "res_attn" if "bottleneck_attn.blocks.0.norm1.weight" in weights
         else "res" if "head.geo.0.weight" in weights
         else "plain"
     )
-    if arch in ("res", "res_attn"):
+    if arch in ("res", "res_attn", "res_attn2"):
         channels = 11 + weights["head.sem.3.weight"].shape[0]
         base = state.get("base") or weights["down.0.conv1.weight"].shape[0]
     else:

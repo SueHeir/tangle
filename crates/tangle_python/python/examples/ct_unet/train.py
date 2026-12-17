@@ -159,7 +159,7 @@ def main():
                         help="training crops per step (a big GPU sits partly idle on one 128^3 crop); validation "
                              "stays one crop at a time, so its loss compares across batch sizes")
     parser.add_argument("--base", type=int, default=16)
-    parser.add_argument("--arch", choices=["res", "res_attn", "plain"], default="res",
+    parser.add_argument("--arch", choices=["res", "res_attn", "res_attn2", "plain"], default="res",
                         help="network architecture: res (residual blocks, trilinear upsample, split heads, deep supervision) or plain (legacy)")
     parser.add_argument("--no-deep-supervision", action="store_true", help="disable decoder deep supervision on res arch")
     parser.add_argument("--ema", type=float, default=0.995, help="EMA weight decay (0 = off; validated and saved as best.pt)")
@@ -250,16 +250,21 @@ def main():
 
     if args.init:
         source = load(args.init, "cpu")
-        args.arch = getattr(source, "arch", "plain")
-        args.base = source.down[0].conv1.out_channels if args.arch == "res" else source.down[0][0].out_channels
+        src_arch = getattr(source, "arch", "plain")
+        # Allow upgrading res/res_attn -> res_attn2 via --init --arch res_attn2; otherwise keep source's arch.
+        if not (src_arch in ("res", "res_attn") and args.arch in ("res_attn", "res_attn2") and args.arch != src_arch):
+            args.arch = src_arch
+        args.base = source.down[0].conv1.out_channels if src_arch in ("res", "res_attn", "res_attn2") else source.down[0][0].out_channels
         hints_in = source.film[0].in_features if getattr(source, "condition", False) else HINT_CODE
-        if source.layout == "classes" and hints_in == HINT_CODE:
+        if source.layout == "classes" and hints_in == HINT_CODE and args.arch == src_arch:
             model = source.to(device)
         elif source.layout in ("classes", "fibers", "bonds", "bondpoints"):
             model = UNet3D(base=args.base, group_sizes=source.group_sizes, condition=source.condition,
                            arch=args.arch).to(device)
             grown = model.state_dict()
             for name, value in source.state_dict().items():
+                if name not in grown:
+                    continue
                 target = grown[name].clone()
                 if target.shape == value.shape:
                     target = value.clone()
@@ -273,7 +278,7 @@ def main():
                 if source.layout != "classes":
                     grown["head.weight"][VOID] = 0.0
                     grown["head.bias"][VOID] = 0.0
-            model.load_state_dict(grown)
+            model.load_state_dict(grown, strict=False)
         else:
             model = UNet3D(base=args.base, group_sizes=source.group_sizes, arch=args.arch).to(device)
             weights = source.state_dict()
