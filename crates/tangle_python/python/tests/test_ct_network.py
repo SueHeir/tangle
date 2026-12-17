@@ -286,7 +286,7 @@ def test_heat_weighted_vote_cells():
     m[maps.RADIUS, 4, 4, 5] = 1.0
     key, count, pos, _, rad = trace_maps.vote_cells(m)
     assert len(key) == 1
-    assert count[0] == pytest.approx(1.25)
+    assert count[0] == pytest.approx(0.9 * 1.25)
     # Heat-weighted mean radius = (5.0 * 1.0 + 1.0 * 0.25) / 1.25 = 4.2 (not unweighted 3.0)
     assert (rad[0] / count[0]) == pytest.approx(4.2)
 

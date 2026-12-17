@@ -560,39 +560,64 @@ def load(path, device: str) -> nn.Module:
     return model
 
 
+_TTA_FLIPS = ((), (0,), (1,), (2,), (0, 1), (0, 2), (1, 2), (0, 1, 2))  # (x=0, y=1, z=2) flip combinations
+
+
+def _unflip_maps(m: torch.Tensor, axes: tuple[int, ...]) -> torch.Tensor:
+    """Undo spatial flips on a predicted (CHANNELS, z, y, x) map tensor, fixing offset & direction signs."""
+    if not axes:
+        return m
+    dims = [{0: -1, 1: -2, 2: -3}[a] for a in axes]
+    out = torch.flip(m, dims).clone()
+    for a in axes:
+        out[OFFSET.start + a] = -out[OFFSET.start + a]
+        for c, (p, q) in zip(range(3, 6), ((0, 1), (0, 2), (1, 2))):
+            if a in (p, q):
+                out[DIRECTION.start + c] = -out[DIRECTION.start + c]
+    return out
+
+
 @torch.no_grad()
 def predict(model: nn.Module, volume: np.ndarray, device: str, grey: tuple[float, float] | None = None,
-            diameters=None, bonds: bool | None = None, bond_ratio: float | None = None, **hints) -> np.ndarray:
+            diameters=None, bonds: bool | None = None, bond_ratio: float | None = None,
+            tta: int = 1, **hints) -> np.ndarray:
     """The network's maps for a whole scan (sides divisible by 16), float32 (CHANNELS, z, y, x): heatmap, fiber
     and binder as probabilities (binder 0 for networks without it), offsets in voxels, the direction tensor as
     predicted, the radius in voxels. ``diameters``, ``bonds``, ``bond_ratio`` and ``hints`` (``ratios``,
     ``hollow``, ``broken``, ``dust``, ``voids``) are the optional hints of ``size_code``; a network trained
-    before a hint existed does not read it."""
+    before a hint existed does not read it. ``tta`` (1, 4 or 8) averages predictions across 3D flip symmetries."""
     model.eval()
-    x = torch.from_numpy(normalize(volume, grey))[None, None].to(device)
+    x0 = torch.from_numpy(normalize(volume, grey))[None, None].to(device)
+    code_t = None
     if getattr(model, "condition", False):
         code = size_code(diameters, bonds, bond_ratio, **hints)[: model.film[0].in_features]
-        out = model(x, torch.from_numpy(code)[None].to(device))[0]
-    else:
-        out = model(x)[0]
-    maps = torch.zeros((CHANNELS, *out.shape[1:]), device=out.device)
-    maps[HEAT] = torch.sigmoid(out[HEAT])
-    maps[OFFSET], maps[DIRECTION] = out[OFFSET], out[DIRECTION]
+        code_t = torch.from_numpy(code)[None].to(device)
     layout = getattr(model, "layout", "classes")
-    if layout == "classes":
-        p = torch.softmax(class_logits(out[None])[0], dim=0)
-        maps[FIBER], maps[BINDER] = p[1:2], p[2:3]
-        maps[RADIUS] = torch.exp(out[RADIUS])
-    elif layout in ("fibers", "bonds", "bondpoints"):
-        maps[FIBER] = torch.sigmoid(out[FIBER])
-        maps[RADIUS] = torch.exp(out[RADIUS])
-        if layout in ("bonds", "bondpoints"):
-            maps[BINDER] = torch.sigmoid(out[BINDER])  # a bondpoints network's bond-point channel is not read
-    else:  # a first-layout network: fiber = not void, radius from its fine / coarse call
-        p = torch.softmax(out[_OLD_TYPE], dim=0)
-        maps[FIBER] = 1.0 - p[0:1]
-        maps[RADIUS] = torch.where(p[2:3] > p[1:2], _OLD_RADIUS[1], _OLD_RADIUS[0])
-    return maps.cpu().numpy()
+    flips = _TTA_FLIPS[: max(1, min(int(tta), len(_TTA_FLIPS)))]
+    acc = None
+    for axes in flips:
+        dims = [{0: -1, 1: -2, 2: -3}[a] for a in axes]
+        x = torch.flip(x0, dims) if dims else x0
+        out = (model(x, code_t) if code_t is not None else model(x))[0]
+        maps = torch.zeros((CHANNELS, *out.shape[1:]), device=out.device)
+        maps[HEAT] = torch.sigmoid(out[HEAT])
+        maps[OFFSET], maps[DIRECTION] = out[OFFSET], out[DIRECTION]
+        if layout == "classes":
+            p = torch.softmax(class_logits(out[None])[0], dim=0)
+            maps[FIBER], maps[BINDER] = p[1:2], p[2:3]
+            maps[RADIUS] = torch.exp(out[RADIUS])
+        elif layout in ("fibers", "bonds", "bondpoints"):
+            maps[FIBER] = torch.sigmoid(out[FIBER])
+            maps[RADIUS] = torch.exp(out[RADIUS])
+            if layout in ("bonds", "bondpoints"):
+                maps[BINDER] = torch.sigmoid(out[BINDER])  # a bondpoints network's bond-point channel is not read
+        else:  # a first-layout network: fiber = not void, radius from its fine / coarse call
+            p = torch.softmax(out[_OLD_TYPE], dim=0)
+            maps[FIBER] = 1.0 - p[0:1]
+            maps[RADIUS] = torch.where(p[2:3] > p[1:2], _OLD_RADIUS[1], _OLD_RADIUS[0])
+        maps = _unflip_maps(maps, axes)
+        acc = maps if acc is None else (acc + maps)
+    return (acc / len(flips)).cpu().numpy()
 
 
 def widen(small: nn.Module, base: int) -> nn.Module:

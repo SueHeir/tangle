@@ -31,10 +31,14 @@ REACH = 1.3  # voxels: axis points within this of the look-ahead point are candi
 AGREE = 0.9  # |cos| between a candidate's direction and the track's
 THICK = 6.0  # voxels: seeds of at least this radius track with the settings below
 THICK_STEP, THICK_REACH, THICK_AGREE = 1.5, 1.6, 0.8
-GAP_STEPS = 4  # straight steps allowed without support
+GAP_STEPS = 7  # straight steps allowed without support
 OWNED_MIN = 1.2  # voxels: a track uses up the axis points within max(this, OWNED_SHARE x its radius)
 OWNED_SHARE = 0.5  # (a thick fiber's votes spread wider, e.g. onto both rims of a dim core)
 OVERLAP_STEPS = 4  # stop after this many steps on used-up points
+FIBER_FLOOR = 0.35  # soft fiber probability floor for voting (weighted by fiber x heat)
+HEADING_MOMENTUM = 0.35  # blend with previous heading to damp single-cell noise
+USED_AGREE = 0.7  # only mark nearby axis points used if their direction agrees with this track
+MAX_RAD_RATIO = 1.6  # rough radius consistency in tracking (avoids thin fibers jumping onto parallel thick ones)
 
 
 def principal(tensor: np.ndarray) -> np.ndarray:
@@ -55,11 +59,13 @@ def vote_cells(maps: np.ndarray, origin=(0, 0, 0), window=None):
     Returns (key, count, position sum, tensor sum, type counts), one row per cell.
     """
     window = window or tuple(slice(0, n) for n in maps.shape[1:])
-    fiber = maps[FIBER][0][window] > 0.5
+    fprob = maps[FIBER][0][window]
+    fiber = fprob > FIBER_FLOOR
     z, y, x = np.nonzero(fiber)
+    fp = fprob[z, y, x].astype(np.float64)
     z, y, x = z + window[0].start, y + window[1].start, x + window[2].start
     heat = np.clip(maps[HEAT][0][z, y, x].astype(np.float64), 0.0, 1.0)
-    weight = 0.25 + 0.75 * heat  # centerline-adjacent voxels carry more weight than outer rims / noisy fringes
+    weight = fp * (0.25 + 0.75 * heat)  # centerline-adjacent high-confidence voxels carry more weight
     offset = maps[OFFSET][:, z, y, x].T.astype(np.float64)
     tensor = maps[DIRECTION][:, z, y, x].T.astype(np.float64) * weight[:, None]
     votes = np.stack([x + origin[2], y + origin[1], z + origin[0]], axis=1) + 0.5 + offset
@@ -124,8 +130,14 @@ def tiled_axis_points(predict_tile, shape, tile: int = 128, stride: int = 64, mi
 
 def trace(maps: np.ndarray, min_length: float = 10.0, min_votes: int = 3, tidy: bool = True):
     """Centerlines (x, y, z voxels) and each one's radius (voxels); ``tidy`` drops doubles and joins gaps."""
-    lines, radii = track(*axis_points(maps, min_votes), shape=maps.shape[1:], min_length=min_length)
-    return tidy_up(lines, radii) if tidy else (lines, radii)
+    prov_min = max(4.0, 0.4 * min_length) if tidy else min_length
+    lines, radii = track(*axis_points(maps, min_votes), shape=maps.shape[1:], min_length=prov_min)
+    if not tidy:
+        return lines, radii
+    lines, radii = tidy_up(lines, radii)
+    kept = [(l, r) for l, r in zip(lines, radii)
+            if len(l) >= 2 and np.linalg.norm(np.diff(l, axis=0), axis=1).sum() >= min_length]
+    return [k[0] for k in kept], [k[1] for k in kept]
 
 
 def tidy_up(lines, radii):
@@ -146,17 +158,21 @@ def track(position, direction, radius, counts, shape, min_length: float = 10.0, 
             continue
         if log and rank % 100000 == 0:
             log(f"tracking: seed {rank}/{len(counts)}, {len(lines)} fibers")
-        stride, reach, agree = ((THICK_STEP, THICK_REACH, THICK_AGREE) if radius[seed] >= THICK
+        r0 = float(radius[seed])
+        stride, reach, agree = ((THICK_STEP, THICK_REACH, THICK_AGREE) if r0 >= THICK
                                 else (STEP, REACH, AGREE))
-        halves = []
+        halves, half_dirs = [], []
         for sign in (1.0, -1.0):
             p, t = position[seed].copy(), sign * direction[seed]
-            path, gaps, overlap = [], 0, 0
+            path, dirs, gaps, overlap = [], [], 0, 0
             while True:
                 ahead = p + stride * t
                 near = np.array(tree.query_ball_point(ahead, reach), dtype=int)
                 if len(near):
-                    near = near[np.abs(direction[near] @ t) >= agree]
+                    ok = np.abs(direction[near] @ t) >= agree
+                    rr = radius[near]
+                    ok &= (rr <= r0 * MAX_RAD_RATIO) & (rr >= r0 / MAX_RAD_RATIO)
+                    near = near[ok]
                 if len(near):
                     w = counts[near].astype(np.float64)
                     new = (position[near] * w[:, None]).sum(0) / w.sum()
@@ -164,7 +180,9 @@ def track(position, direction, radius, counts, shape, min_length: float = 10.0, 
                     step = new - p
                     if np.linalg.norm(step) < 0.3:  # no progress
                         break
-                    t_new = d / max(np.linalg.norm(d), 1e-9)
+                    t_local = d / max(np.linalg.norm(d), 1e-9)
+                    t_new = HEADING_MOMENTUM * t + (1.0 - HEADING_MOMENTUM) * t_local
+                    t_new /= max(np.linalg.norm(t_new), 1e-9)
                     gaps = 0
                     overlap = overlap + 1 if used[near].mean() > 0.5 else 0
                     if overlap >= OVERLAP_STEPS:
@@ -176,6 +194,7 @@ def track(position, direction, radius, counts, shape, min_length: float = 10.0, 
                         break
                     p = ahead
                 path.append(p.copy())
+                dirs.append(t.copy())
                 if np.any(p < -1) or np.any(p > np.array(shape[::-1]) + 1):
                     break
                 if len(path) > 2000:
@@ -183,17 +202,25 @@ def track(position, direction, radius, counts, shape, min_length: float = 10.0, 
             # drop the unsupported coasting at the end
             if gaps:
                 path = path[: len(path) - gaps]
+                dirs = dirs[: len(dirs) - gaps]
             halves.append(path)
+            half_dirs.append(dirs)
         line = np.array(halves[1][::-1] + [position[seed]] + halves[0])
-        owned = max(OWNED_MIN, OWNED_SHARE * radius[seed])
-        for q in line:  # use up the points along it, even if it is too short to keep
-            used[tree.query_ball_point(q, owned)] = True
+        ldirs = np.array(half_dirs[1][::-1] + [direction[seed]] + half_dirs[0])
         used[seed] = True
         if len(line) < 2 or np.linalg.norm(np.diff(line, axis=0), axis=1).sum() < min_length:
             continue
-        near = np.unique(np.concatenate([tree.query_ball_point(q, owned) for q in line])).astype(int)
+        owned = max(OWNED_MIN, OWNED_SHARE * r0)
+        near_all = []
+        for q, dq in zip(line, ldirs):
+            idx = np.array(tree.query_ball_point(q, owned), dtype=int)
+            if len(idx):
+                aligned = np.abs(direction[idx] @ dq) >= USED_AGREE
+                used[idx[aligned]] = True
+                near_all.append(idx[aligned])
+        near = np.unique(np.concatenate(near_all)).astype(int) if near_all else np.array([], dtype=int)
         lines.append(line)
-        line_radii.append(float(np.median(radius[near])) if len(near) else float(radius[seed]))
+        line_radii.append(float(np.median(radius[near])) if len(near) else r0)
     return lines, line_radii
 
 
