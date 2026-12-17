@@ -506,11 +506,10 @@ def main() -> None:
     parser.add_argument("--no-overlap-check", action="store_true",
                         help="keep structures whose fibers pass through each other (as every set made before had them)")
     args = parser.parse_args()
-    if args.fast_relax:
-        import ct_examples as ex
-        ex.TRUTH_RELAXATION = {"max_iterations": 3000, "neighbor_skin_scale": 0.5, "neighbor_capacity": 192}
     sys.path.append(str(Path(__file__).resolve().parents[1]))
     import ct_examples as ex
+    if args.fast_relax:
+        ex.TRUTH_RELAXATION = {"max_iterations": 3000, "neighbor_skin_scale": 0.5, "neighbor_capacity": 192}
 
     args.out.mkdir(parents=True, exist_ok=True)
     cache = args.out / ".cache"
