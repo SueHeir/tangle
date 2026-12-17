@@ -575,7 +575,7 @@ def main() -> None:
         if most is not None and scan.binder_occupancy is not None and float((scan.binder_occupancy > 0.5).mean()) > most:
             print(f"{name}: skipped (binder {float((scan.binder_occupancy > 0.5).mean()):.1%} > {most:.0%})", flush=True)
             continue
-        made_here = family in ("mixed", "bends", "networks", "highvf", "empty", "edges")  # rendered by mixed.py: its own point table (thinning fibers' radii)
+        made_here = family in ("mixed", "bends", "networks", "highvf", "lowvf", "mixedvf", "empty", "edges")  # rendered by mixed.py: its own point table (thinning fibers' radii)
         table = scan.table if made_here else point_table(scan)
         fiber_free = family == "empty" or (family == "edges" and varied["field"]["kind"] != "fibers")
         if not len(table["pos"]) and not fiber_free:  # e.g. a sparse scan whose fibers all lie past a cut face
