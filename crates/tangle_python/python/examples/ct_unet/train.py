@@ -54,10 +54,10 @@ class _ReadOnce(dict):
 
 class Crops(Dataset):
     def __init__(self, files, crop: int, per_volume: int, seed: int, train: bool = True, noise: float = 0.0,
-                 hint_rates: dict | None = None, full_3d: bool = True, cache_size: int = 8):
+                 hint_rates: dict | None = None, full_3d: bool = True, cache_size: int = 8, shading: float = 0.0):
         """``hint_rates``: ``draw_hints``' chances (blank, sizes, binder, extra) for training crops."""
         self.files, self.crop, self.per_volume, self.seed, self.train = files, crop, per_volume, seed, train
-        self.noise, self.hint_rates, self.full_3d = noise, hint_rates or {}, full_3d
+        self.noise, self.hint_rates, self.full_3d, self.shading = noise, hint_rates or {}, full_3d, shading
         self._cache_size = max(int(cache_size), 0)
         self._cache: dict[Path, _ReadOnce] = {}
 
@@ -98,6 +98,16 @@ class Crops(Dataset):
             sample = augment(sample, rng, full_3d=self.full_3d)
             # Grey level jitter: real scans differ in contrast and offset.
             sample["image"] = (sample["image"] * rng.uniform(0.8, 1.25) + rng.uniform(-0.1, 0.1)).astype(np.float32)
+            if self.shading > 0 and rng.random() < 0.5:
+                # Smooth 3D linear + cupping bias field (simulates beam hardening / scanner intensity drift).
+                nz, ny, nx = sample["image"].shape[1:]
+                gz = np.linspace(-1.0, 1.0, nz, dtype=np.float32)[:, None, None]
+                gy = np.linspace(-1.0, 1.0, ny, dtype=np.float32)[None, :, None]
+                gx = np.linspace(-1.0, 1.0, nx, dtype=np.float32)[None, None, :]
+                slope = rng.uniform(-self.shading, self.shading, size=3).astype(np.float32)
+                cup = np.float32(rng.uniform(-0.5 * self.shading, 0.5 * self.shading))
+                ramp = 1.0 + slope[0] * gz + slope[1] * gy + slope[2] * gx + cup * (gx * gx + gy * gy - np.float32(0.67))
+                sample["image"] = (sample["image"] * np.clip(ramp, np.float32(0.6), np.float32(1.4))[None]).astype(np.float32)
             if self.noise > 0 and rng.random() < 0.7:
                 # Correlated noise: CT reconstructions often have noise correlated over about a
                 # voxel, which the simulated scans mostly lack; without it the network can call
@@ -176,6 +186,10 @@ def main():
     parser.add_argument("--condition", action="store_true", help="add the fiber-size conditioning (FiLM)")
     parser.add_argument("--widen", type=int, help="with --init: widen that network to this base width (Net2Net)")
     parser.add_argument("--noise", type=float, default=0.0, help="correlated-noise augmentation sd (0 = off)")
+    parser.add_argument("--shading", type=float, default=0.0,
+                        help="smooth 3D beam-hardening / shading ramp amplitude (0 = off; e.g. 0.18)")
+    parser.add_argument("--balance", type=float, default=1.0,
+                        help="per-folder sampling exponent: 1.0 = uniform over files, 0.5 = sqrt-balanced by folder")
     parser.add_argument("--amp", choices=["off", "bf16", "fp16"], default="off", help="mixed precision (CUDA only)")
     parser.add_argument("--refresh-every", type=int, default=0,
                         help="re-list the data folders every N steps (0 = once per pass), so scans still arriving join")
@@ -330,10 +344,19 @@ def main():
             files = box[0]
         rates = {"blank": args.blank_rate, "sizes": args.size_rate, "binder": args.hint_rate, "extra": args.extra_rate}
         crops = Crops(files, args.crop, 2, step * world + rank, noise=args.noise, hint_rates=rates,
-                      full_3d=not args.no_full_3d)
+                      full_3d=not args.no_full_3d, shading=args.shading)
         # several GPUs: each takes its own share of the crops (the same number each, so they stay in step)
-        share = (torch.utils.data.distributed.DistributedSampler(crops, num_replicas=world, rank=rank, seed=step)
-                 if shared else None)
+        if shared:
+            share = torch.utils.data.distributed.DistributedSampler(crops, num_replicas=world, rank=rank, seed=step)
+        elif args.balance < 1.0:
+            from collections import Counter
+            counts = Counter(p.parent for p in files)
+            w_file = [counts[p.parent] ** (args.balance - 1.0) for p in files]
+            w_crop = torch.as_tensor([w for w in w_file for _ in range(crops.per_volume)], dtype=torch.double)
+            gen = torch.Generator().manual_seed(step + 1)
+            share = torch.utils.data.WeightedRandomSampler(w_crop, num_samples=len(crops), replacement=True, generator=gen)
+        else:
+            share = None
         loader = DataLoader(crops, batch_size=args.batch, shuffle=share is None, sampler=share, drop_last=True,
                             num_workers=args.workers, persistent_workers=False, prefetch_factor=2,
                             # pinned batches: a helper thread copies each one into page-locked memory, so the
