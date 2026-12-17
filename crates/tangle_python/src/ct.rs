@@ -876,6 +876,66 @@ pub(crate) fn ct_back_project(
     Ok(())
 }
 
+/// Circular cone-beam line integrals of a `(z, y, x)` sample at `angles` (radians) into `out`,
+/// an `(angles, height, width)` array (see `tangle_ct::scan::project_cone`).
+#[pyfunction]
+pub(crate) fn ct_project_cone(
+    sample: PyBuffer<f32>,
+    angles: Vec<f64>,
+    sod: f64,
+    out: PyBuffer<f32>,
+) -> PyResult<()> {
+    let shape = volume_shape(&sample, "sample")?;
+    let (height, width) = match out.shape() {
+        [a, h, w] if *a == angles.len() => (*h, *w),
+        _ => {
+            return Err(PyValueError::new_err(
+                "out must be (angles, height, width)",
+            ))
+        }
+    };
+    let result = tangle_ct::scan::project_cone(
+        read(&sample, "sample")?,
+        shape,
+        &angles,
+        height,
+        width,
+        sod,
+    );
+    write(&out, "out")?.copy_from_slice(&result);
+    Ok(())
+}
+
+/// FDK cone-beam back-projection of `(angles, height, width)` projections over `out`
+/// (see `tangle_ct::scan::back_project_cone`).
+#[pyfunction]
+pub(crate) fn ct_back_project_cone(
+    projections: PyBuffer<f32>,
+    angles: Vec<f64>,
+    sod: f64,
+    out: PyBuffer<f32>,
+) -> PyResult<()> {
+    let shape = volume_shape(&out, "out")?;
+    let (height, width) = match projections.shape() {
+        [a, h, w] if *a == angles.len() => (*h, *w),
+        _ => {
+            return Err(PyValueError::new_err(
+                "projections must be (angles, height, width)",
+            ))
+        }
+    };
+    let result = tangle_ct::scan::back_project_cone(
+        read(&projections, "projections")?,
+        &angles,
+        height,
+        width,
+        shape,
+        sod,
+    );
+    write(&out, "out")?.copy_from_slice(&result);
+    Ok(())
+}
+
 /// The grey the lines should show over box `[low, high)` into `out`, a
 /// `(z, y, x)` array of the box (see `_grey.render_grey`).
 #[pyfunction]

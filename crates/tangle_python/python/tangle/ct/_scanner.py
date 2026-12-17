@@ -92,6 +92,8 @@ class Scanner:
     paganin_alpha: float = 0.0
     # Edge-preserving TV-like denoising strength (0 = off; mimics iterative / SIRT / TV-regularized reconstructions).
     tv_weight: float = 0.0
+    # Cone-beam half-angle in degrees at the volume edge (0 = parallel beam; e.g. 5-18 deg for lab micro-CT FDK).
+    cone_angle: float = 0.0
 
 
 def acquire(
@@ -117,21 +119,37 @@ def acquire(
     from . import _native
 
     nz, ny, nx = attenuation.shape
+    cone = scanner.cone_angle > 0
     # The detector spans the slice's diagonal, so every ray through it is seen.
-    width = int(np.ceil(np.hypot(ny, nx))) + 4
-    count = scanner.angles or width
-    angles = np.arange(count) * (np.pi / count)
+    diag = float(np.hypot(ny, nx))
+    if cone:
+        rad = np.deg2rad(float(scanner.cone_angle))
+        sod = max(0.5 * max(nz, ny, nx) / np.tan(rad), 0.75 * diag)
+        # Pad detector width/height slightly so cone magnification at the near edge never clips.
+        mag = sod / max(sod - 0.5 * diag, 1.0)
+        width = int(np.ceil(diag * mag)) + 6
+        height = int(np.ceil(nz * mag)) + 6
+        count = scanner.angles or width
+        angles = np.arange(count) * (2.0 * np.pi / count)  # 360 deg full-scan FDK
+    else:
+        sod = 0.0
+        width = int(np.ceil(diag)) + 4
+        height = nz
+        count = scanner.angles or width
+        angles = np.arange(count) * (np.pi / count)
     steps = max(int(scanner.motion_steps), 1) if warp is not None else 1
     blocks = np.array_split(np.arange(count), steps)
-    line = np.empty((count, nz, width), dtype=np.float32)  # (angle, z, u)
+    line = np.empty((count, height, width), dtype=np.float32)  # (angle, v, u)
     phase_line = np.empty_like(line) if phase is not None else None
     for step, block in enumerate(blocks):
         # Each stretch of angles sees the sample where it stood then.
         moved = attenuation if warp is None else warp(step, attenuation)
-        line[block] = _native.project(moved, angles[block], width)
+        line[block] = (_native.project_cone(moved, angles[block], height, width, sod) if cone
+                       else _native.project(moved, angles[block], width))
         if phase is not None:
             moved = phase if warp is None else warp(step, phase)
-            phase_line[block] = _native.project(moved, angles[block], width)
+            phase_line[block] = (_native.project_cone(moved, angles[block], height, width, sod) if cone
+                                 else _native.project(moved, angles[block], width))
 
     if scanner.beam_hardening > 0:
         line = line / (1.0 + scanner.beam_hardening * line)
@@ -147,7 +165,7 @@ def acquire(
         blur = scanner.resolution / (2.0 * np.sqrt(2.0 * np.log(2.0)) * voxel_size)
     if blur > 0:
         intensity = gaussian_filter(intensity, (0, blur, blur))
-    gain = 1.0 + scanner.ring_strength * rng.standard_normal((1, nz, width)).astype(np.float32)
+    gain = 1.0 + scanner.ring_strength * rng.standard_normal((1, height, width)).astype(np.float32)
     counts = rng.poisson(np.clip(intensity * gain, 0.0, None) * scanner.photons).astype(np.float32)
     if scanner.noise_blur > 0:
         counts = gaussian_filter(counts, (0, scanner.noise_blur, scanner.noise_blur))
@@ -157,8 +175,15 @@ def acquire(
         norm_intensity = np.maximum(_paganin(norm_intensity, scanner.paganin_alpha), 0.5 / scanner.photons)
     measured = -np.log(norm_intensity)
 
-    # Filtered back-projection, the inverse of the projector above.
-    volume = _native.back_project(_filter(measured, scanner.filter), angles, attenuation.shape)
+    # Filtered back-projection (parallel FBP or 360° cone-beam FDK).
+    if cone:
+        v = (np.arange(height, dtype=np.float32) + 0.5 - 0.5 * height)[:, None]
+        u = (np.arange(width, dtype=np.float32) + 0.5 - 0.5 * width)[None, :]
+        cos_weight = (sod / np.sqrt(sod * sod + u * u + v * v)).astype(np.float32)
+        filtered = _filter(measured * cos_weight[None, :, :], scanner.filter)
+        volume = _native.back_project_cone(filtered, angles, attenuation.shape, sod)
+    else:
+        volume = _native.back_project(_filter(measured, scanner.filter), angles, attenuation.shape)
     volume *= np.pi / count
     if scanner.tv_weight > 0:
         volume = _tv_denoise_3d(volume, scanner.tv_weight)

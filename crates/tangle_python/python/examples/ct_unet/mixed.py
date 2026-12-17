@@ -171,6 +171,7 @@ def mixed_settings(index: int) -> dict:
     scanner["paganin_alpha"] = (round(float(scanner["propagation"] * _log_uniform(rr, 0.1, 0.8)), 3)
                                 if scanner["propagation"] > 0 and rr.random() < 0.3 else 0.0)
     scanner["tv_weight"] = round(float(_log_uniform(rr, 0.05, 0.35)), 3) if rr.random() < 0.25 else 0.0
+    scanner["cone_angle"] = round(float(rr.uniform(5.0, 18.0)), 2) if rr.random() < 0.4 else 0.0
     return {"index": index, "fill": fill, "total": round(total, 4), "orientation": orientation,
             "tilt": round(float(rng.uniform(0.05, 0.5)), 2), "aligned_axis": int(rng.integers(0, 3)),
             "types": types, "pockets": pockets, "binder": binder, "dust": dust, "edge": edge, "fov": fov,
@@ -1229,7 +1230,8 @@ def render(truth, fibers: list[Fiber], s: dict) -> MixedScan:
                       beam_hardening=sc["beam_hardening"], slice_drift=sc["slice_drift"],
                       filter=sc.get("filter", "shepp-logan"),
                       paganin_alpha=sc.get("paganin_alpha", 0.0),
-                      tv_weight=sc.get("tv_weight", 0.0))
+                      tv_weight=sc.get("tv_weight", 0.0),
+                      cone_angle=sc.get("cone_angle", 0.0))
     srng = np.random.default_rng(s["seed"])
     warp = motion_warp(labels, scanner, voxel, srng) if (scanner.fiber_motion > 0 or scanner.drift > 0) else None
     attenuation = acquire(sample, scanner, srng, voxel, phase, warp) / fa
@@ -1249,6 +1251,14 @@ def render(truth, fibers: list[Fiber], s: dict) -> MixedScan:
         quant_pool = attenuation[~debris] if debris.any() and (~debris).any() else attenuation
         low, high = np.percentile(quant_pool, [0.5, 99.5])
         volume = np.clip((attenuation - low) / max(high - low, 1e-6) * 65535, 0, 65535).astype(np.uint16)
+        # For high-VF scans (>=30% solid), store true void/fiber reference greys so training normalization
+        # does not mistake fiber/resin for void when the 50th percentile shifts above void.
+        if s.get("family") == "highvf":
+            void_mask = (labels == 0) & (~debris) & ((binder_occ < 0.1) if binder_occ is not None else True)
+            fiber_mask = labels > 0
+            if void_mask.any() and fiber_mask.any():
+                grey = np.array([float(np.median(volume[void_mask])),
+                                 float(np.percentile(volume[fiber_mask], 95.0))], np.float32)
 
     # The field of view's edge: no data beyond it (zero, or the void's grey).
     fov = s["fov"]

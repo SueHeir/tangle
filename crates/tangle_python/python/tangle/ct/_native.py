@@ -338,3 +338,19 @@ def back_project(projections, angles, shape) -> np.ndarray:
     _tangle.ct_back_project(_f32(projections), [float(a) for a in angles], out)
     return out
 
+
+def project_cone(sample, angles, height: int, width: int, sod: float) -> np.ndarray:
+    """Circular cone-beam line integrals of ``(z, y, x)`` sample: ``(angles, height, width)``."""
+    sample = _f32(sample)
+    angles = [float(a) for a in angles]
+    out = np.empty((len(angles), int(height), int(width)), dtype=np.float32)
+    _tangle.ct_project_cone(sample, angles, float(sod), out)
+    return out
+
+
+def back_project_cone(projections, angles, shape, sod: float) -> np.ndarray:
+    """FDK cone-beam back-projection of ``(angles, height, width)`` projections over ``shape``."""
+    out = np.empty(tuple(int(n) for n in shape), dtype=np.float32)
+    _tangle.ct_back_project_cone(_f32(projections), [float(a) for a in angles], float(sod), out)
+    return out
+

@@ -265,6 +265,11 @@ def test_scanner_filters_paganin_and_tv():
         rec = acquire(vol, sc, np.random.default_rng(0))
         assert rec.shape == vol.shape and np.isfinite(rec).all()
         assert rec[:, 11:13, 11:13].mean() > rec[:, 1:4, 1:4].mean()
+    # Cone-beam FDK (360 deg full scan)
+    cone_sc = Scanner(photons=3000.0, angles=48, cone_angle=12.0, filter="hann", propagation=1.5, delta_beta=4.0)
+    rec_cone = acquire(vol, cone_sc, np.random.default_rng(1))
+    assert rec_cone.shape == vol.shape and np.isfinite(rec_cone).all()
+    assert rec_cone[4:12, 11:13, 11:13].mean() > rec_cone[4:12, 1:4, 1:4].mean() + 0.005
 
 
 def test_heat_weighted_vote_cells():
